@@ -490,6 +490,50 @@ a.btn[aria-disabled='true'] {
   align-items: center;
 }
 
+.meta-dashboard .meta-section h2 {
+  margin: 0 0 0.35rem;
+}
+
+.meta-dashboard .meta-section > .empty {
+  margin-top: 0;
+}
+
+.webhook-fields-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.webhook-field-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.45rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.webhook-field-chip:has(input:checked) {
+  border-color: rgba(193, 53, 132, 0.45);
+  background: #fdf2f8;
+}
+
+.meta-login-url-block {
+  margin-top: 0.85rem;
+}
+
+.meta-webhook-stats {
+  margin-top: 0.75rem;
+}
+
+.ig-account-title {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
 @media (max-width: 700px) {
   .custom-kv-row {
     grid-template-columns: 1fr;
@@ -573,6 +617,21 @@ a.btn[aria-disabled='true'] {
 
 .public-base-field {
   margin-top: 1rem;
+}
+
+.hosted-origin-panel {
+  margin-top: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+}
+
+.hosted-origin-panel .empty {
+  margin: 0;
 }
 
 .integrations-products {

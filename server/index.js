@@ -46,6 +46,13 @@ import { piperAvailable, synthesizeSpeechWithPiper } from './piperTts.js'
 import { getChatAudioClip, storeChatAudioClip } from './chatAudioStore.js'
 import { registerInstagramRoutes } from './instagram.js'
 import { createPlaygroundSettingsStore } from './playgroundSettings.js'
+import {
+  detectPublicBaseFromRequest,
+  getRequestPublicBaseUrl,
+  normalizeOrigin,
+  publicBaseContext,
+  shouldAdoptPublicBase,
+} from './publicBase.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 dotenv.config({ path: path.join(__dirname, '.env') })
@@ -451,9 +458,34 @@ function buildSystemPrompt(phone = '', { bookingOnly = false } = {}) {
 
 loadChatHistoriesFromDisk()
 
-app.use(cors({ origin: true }))
-app.use(express.json({ limit: '2mb' }))
+app.set('trust proxy', true)
+app.use(
+  cors({
+    origin: true,
+    allowedHeaders: ['Content-Type', 'X-Lab-Public-Origin'],
+  }),
+)
+app.use(
+  express.json({
+    limit: '2mb',
+    verify: (req, _res, buf) => {
+      // Needed for Meta X-Hub-Signature-256 verification on Instagram/WhatsApp webhooks
+      req.rawBody = Buffer.from(buf)
+    },
+  }),
+)
 app.use(express.urlencoded({ extended: true }))
+
+/** Auto-detect hosted origin (browser / tunnel) for callback + OAuth URLs. */
+app.use((req, res, next) => {
+  const detected = detectPublicBaseFromRequest(req)
+  if (detected && shouldAdoptPublicBase(config.publicBaseUrl, detected)) {
+    config.publicBaseUrl = detected
+  }
+  const publicBaseUrl = detected || config.publicBaseUrl.replace(/\/$/, '')
+  req.publicBaseUrl = publicBaseUrl
+  publicBaseContext.run({ publicBaseUrl }, next)
+})
 
 function nowIso() {
   return new Date().toISOString()
@@ -541,9 +573,10 @@ function broadcastSse(data) {
 const instagramApi = registerInstagramRoutes(app, {
   pushEvent,
   broadcastSse,
-  getPublicBaseUrl: () => config.publicBaseUrl,
+  getPublicBaseUrl: () => getRequestPublicBaseUrl(config.publicBaseUrl),
   getMetaApp: () => playgroundSettings.getMetaApp(),
   saveMetaApp: (patch) => playgroundSettings.applyMetaAppPatch(patch),
+  dataDir: DATA_DIR,
 })
 
 app.get('/api/playground/settings', (_req, res) => {
@@ -574,15 +607,17 @@ app.post('/api/playground/settings', (req, res) => {
 
 function safeConfig() {
   const configured = Boolean(config.accessToken && config.phoneNumberId)
+  const base = getRequestPublicBaseUrl(config.publicBaseUrl)
   return {
     apiVersion: config.apiVersion,
     phoneNumberId: config.phoneNumberId || null,
     businessAccountId: config.businessAccountId || null,
     testRecipient: config.testRecipient || null,
     verifyToken: config.verifyToken,
-    publicBaseUrl: config.publicBaseUrl.replace(/\/$/, ''),
-    callbackUrl: `${config.publicBaseUrl.replace(/\/$/, '')}/webhooks/whatsapp`,
-    instagramCallbackUrl: `${config.publicBaseUrl.replace(/\/$/, '')}/webhooks/instagram`,
+    publicBaseUrl: base,
+    publicBaseUrlSource: 'hosted_origin',
+    callbackUrl: `${base}/webhooks/whatsapp`,
+    instagramCallbackUrl: `${base}/webhooks/instagram`,
     instagram: instagramApi.safeConfig(),
     hasAccessToken: Boolean(config.accessToken),
     accessTokenMasked: maskToken(config.accessToken),
@@ -2094,7 +2129,9 @@ function applyConfigBody(body) {
     config.testRecipient = body.testRecipient.trim()
   }
   if (typeof body.publicBaseUrl === 'string' && body.publicBaseUrl.trim()) {
-    config.publicBaseUrl = body.publicBaseUrl.trim().replace(/\/$/, '')
+    // Manual override still allowed for advanced cases; normal UI uses hosted origin.
+    const next = normalizeOrigin(body.publicBaseUrl.trim())
+    if (next) config.publicBaseUrl = next
   }
   if (typeof body.accessToken === 'string') {
     const next = body.accessToken.trim()

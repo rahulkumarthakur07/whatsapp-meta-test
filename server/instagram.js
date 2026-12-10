@@ -1,9 +1,10 @@
 /**
  * Instagram Messaging API + Instagram Login (OAuth) playground.
- * Webhooks, Graph send/receive, and Meta App Dashboard URLs for local testing.
+ * Real Meta Graph/Instagram OAuth, webhooks (signature + dedupe), and subscribed_apps.
  */
 
 import crypto from 'node:crypto'
+import { createInstagramStore } from './instagramStore.js'
 
 function nowIso() {
   return new Date().toISOString()
@@ -12,6 +13,12 @@ function nowIso() {
 function maskToken(token) {
   if (!token) return null
   if (token.length <= 10) return '••••••••'
+  return `${token.slice(0, 4)}…${token.slice(-4)}`
+}
+
+function maskVerifyToken(token) {
+  if (!token) return null
+  if (token.length <= 8) return '••••••••'
   return `${token.slice(0, 4)}…${token.slice(-4)}`
 }
 
@@ -64,29 +71,54 @@ function parseSignedRequest(signedRequest, appSecret) {
 }
 
 /**
+ * @param {import('express').Request} req
+ * @param {string} appSecret
+ */
+function verifyHubSignature(req, appSecret) {
+  if (!appSecret) {
+    return { ok: false, reason: 'missing_app_secret' }
+  }
+  const header = String(req.get('X-Hub-Signature-256') || '')
+  if (!header.startsWith('sha256=')) {
+    return { ok: false, reason: 'missing_signature_header' }
+  }
+  const raw =
+    req.rawBody instanceof Buffer
+      ? req.rawBody
+      : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}))
+  const expected =
+    'sha256=' + crypto.createHmac('sha256', appSecret).update(raw).digest('hex')
+  const a = Buffer.from(header)
+  const b = Buffer.from(expected)
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { ok: false, reason: 'signature_mismatch' }
+  }
+  return { ok: true }
+}
+
+/**
  * @param {object} deps
  * @param {(event: object) => void} deps.pushEvent
  * @param {(data: object) => void} deps.broadcastSse
  * @param {() => string} deps.getPublicBaseUrl
  * @param {() => { appId: string, appSecret: string, scopes: string }} [deps.getMetaApp]
  * @param {(patch: { appId?: string, appSecret?: string, scopes?: string }) => { appId: string, appSecret: string, scopes: string }} [deps.saveMetaApp]
+ * @param {string} [deps.dataDir]
  */
 export function registerInstagramRoutes(app, deps) {
-  const { pushEvent, broadcastSse, getPublicBaseUrl, getMetaApp, saveMetaApp } = deps
+  const { pushEvent, broadcastSse, getPublicBaseUrl, getMetaApp, saveMetaApp, dataDir } = deps
+  const store = createInstagramStore(dataDir || new URL('./data', import.meta.url).pathname)
 
   const seededMeta = typeof getMetaApp === 'function' ? getMetaApp() : null
+  const saved = store.getConnection()
 
   const ig = {
-    accessToken: process.env.INSTAGRAM_ACCESS_TOKEN || '',
-    igUserId: process.env.INSTAGRAM_IG_USER_ID || '',
-    pageId: process.env.INSTAGRAM_PAGE_ID || '',
-    verifyToken:
-      process.env.INSTAGRAM_VERIFY_TOKEN ||
-      process.env.WHATSAPP_VERIFY_TOKEN ||
-      'mero_instagram_webhook_secret_2026',
-    apiVersion: process.env.INSTAGRAM_API_VERSION || process.env.WHATSAPP_API_VERSION || 'v21.0',
-    testRecipientIgsid: process.env.INSTAGRAM_TEST_RECIPIENT_IGSID || '',
-    // Playground UI settings win; env is only a first-boot seed.
+    accessToken: store.getAccessToken() || process.env.INSTAGRAM_ACCESS_TOKEN || '',
+    igUserId: saved.igUserId || process.env.INSTAGRAM_IG_USER_ID || '',
+    pageId: saved.pageId || process.env.INSTAGRAM_PAGE_ID || '',
+    verifyToken: saved.verifyToken,
+    apiVersion: saved.apiVersion || process.env.INSTAGRAM_API_VERSION || 'v21.0',
+    testRecipientIgsid: saved.testRecipientIgsid || '',
     appId: seededMeta?.appId || process.env.META_APP_ID || process.env.INSTAGRAM_APP_ID || '',
     appSecret:
       seededMeta?.appSecret ||
@@ -94,7 +126,58 @@ export function registerInstagramRoutes(app, deps) {
       process.env.INSTAGRAM_APP_SECRET ||
       '',
     scopes: (seededMeta?.scopes || process.env.INSTAGRAM_OAUTH_SCOPES || DEFAULT_IG_SCOPES).trim(),
-    oauthState: process.env.INSTAGRAM_OAUTH_STATE || crypto.randomBytes(12).toString('hex'),
+    oauthRedirectOverride: saved.oauthRedirectUri || '',
+  }
+
+  /** @type {Map<string, number>} state -> expiresAt ms */
+  const pendingOauthStates = new Map()
+  const OAUTH_STATE_TTL_MS = 10 * 60 * 1000
+
+  /** @type {string | null} */
+  let connectedAt = saved.connectedAt || null
+  /** @type {Record<string, unknown> | null} */
+  let connectedAccount = saved.username
+    ? {
+        id: saved.igUserId,
+        username: saved.username,
+        name: saved.name,
+        account_type: saved.accountType,
+        profile_picture_url: saved.profilePictureUrl,
+      }
+    : null
+  /** @type {string | null} */
+  let webhookVerifiedAt = saved.webhookVerifiedAt || null
+  let webhookPostsReceived = 0
+  let messagesSent = 0
+  let messagesReceived = 0
+  /** @type {string | null} */
+  let tokenExpiresAt = saved.tokenExpiresAt || null
+  /** @type {'short' | 'long' | null} */
+  let tokenType = saved.tokenType || null
+  /** @type {boolean | null} */
+  let webhookSubscribed = saved.webhookSubscribed
+  /** @type {string | null} */
+  let webhookSubscribedAt = saved.webhookSubscribedAt
+  /** @type {string | null} */
+  let webhookSubscribeError = saved.webhookSubscribeError
+  /** @type {string[]} */
+  let webhookSubscribedFields = saved.webhookSubscribedFields || []
+  /** @type {string[]} */
+  let selectedWebhookFields = saved.selectedWebhookFields || ['messages', 'messaging_seen']
+
+  /** @type {Array<Record<string, unknown>>} */
+  const oauthEvents = []
+  /** @type {Array<Record<string, unknown>>} */
+  const privacyEvents = []
+
+  function pushOauthEvent(entry) {
+    oauthEvents.unshift({ at: nowIso(), ...entry })
+    if (oauthEvents.length > 40) oauthEvents.length = 40
+  }
+
+  function pushPrivacyEvent(entry) {
+    privacyEvents.unshift({ at: nowIso(), ...entry })
+    if (privacyEvents.length > 40) privacyEvents.length = 40
   }
 
   function syncMetaFromStore() {
@@ -114,29 +197,38 @@ export function registerInstagramRoutes(app, deps) {
     })
   }
 
-  /** @type {string | null} */
-  let connectedAt = null
-  /** @type {Record<string, unknown> | null} */
-  let connectedAccount = null
-  /** @type {string | null} */
-  let webhookVerifiedAt = null
-  let webhookPostsReceived = 0
-  let messagesSent = 0
-  let messagesReceived = 0
-
-  /** @type {Array<Record<string, unknown>>} */
-  const oauthEvents = []
-  /** @type {Array<Record<string, unknown>>} */
-  const privacyEvents = []
-
-  function pushOauthEvent(entry) {
-    oauthEvents.unshift({ at: nowIso(), ...entry })
-    if (oauthEvents.length > 40) oauthEvents.length = 40
-  }
-
-  function pushPrivacyEvent(entry) {
-    privacyEvents.unshift({ at: nowIso(), ...entry })
-    if (privacyEvents.length > 40) privacyEvents.length = 40
+  function persistConnection(extra = {}) {
+    store.updateConnection({
+      accessToken: ig.accessToken || undefined,
+      clearAccessToken: !ig.accessToken ? true : undefined,
+      igUserId: ig.igUserId,
+      pageId: ig.pageId,
+      username:
+        typeof connectedAccount?.username === 'string' ? connectedAccount.username : null,
+      name: typeof connectedAccount?.name === 'string' ? connectedAccount.name : null,
+      accountType:
+        typeof connectedAccount?.account_type === 'string'
+          ? connectedAccount.account_type
+          : null,
+      profilePictureUrl:
+        typeof connectedAccount?.profile_picture_url === 'string'
+          ? connectedAccount.profile_picture_url
+          : null,
+      connectedAt,
+      tokenExpiresAt,
+      tokenType,
+      verifyToken: ig.verifyToken,
+      oauthRedirectUri: ig.oauthRedirectOverride,
+      apiVersion: ig.apiVersion,
+      testRecipientIgsid: ig.testRecipientIgsid,
+      selectedWebhookFields,
+      webhookSubscribed,
+      webhookSubscribedAt,
+      webhookSubscribeError,
+      webhookSubscribedFields,
+      webhookVerifiedAt,
+      ...extra,
+    })
   }
 
   function graphUrl(pathname) {
@@ -149,35 +241,62 @@ export function registerInstagramRoutes(app, deps) {
     return `https://graph.instagram.com/${version}${pathname}`
   }
 
-  function publicUrls() {
+  function mintOauthState() {
+    const state = crypto.randomBytes(24).toString('hex')
+    const expires = Date.now() + OAUTH_STATE_TTL_MS
+    pendingOauthStates.set(state, expires)
+    for (const [k, exp] of pendingOauthStates) {
+      if (exp < Date.now()) pendingOauthStates.delete(k)
+    }
+    return state
+  }
+
+  function consumeOauthState(state) {
+    if (!state) return false
+    const exp = pendingOauthStates.get(state)
+    pendingOauthStates.delete(state)
+    return Boolean(exp && exp >= Date.now())
+  }
+
+  function resolveOauthRedirectUri() {
+    const base = getPublicBaseUrl().replace(/\/$/, '')
+    const override = (ig.oauthRedirectOverride || '').trim()
+    return override || `${base}/auth/instagram/callback`
+  }
+
+  function buildLoginUrl(state) {
+    syncMetaFromStore()
+    if (!ig.appId) return null
+    const params = new URLSearchParams({
+      client_id: ig.appId,
+      redirect_uri: resolveOauthRedirectUri(),
+      scope: ig.scopes || DEFAULT_IG_SCOPES,
+      response_type: 'code',
+      state,
+    })
+    return `https://www.instagram.com/oauth/authorize?${params.toString()}`
+  }
+
+  function publicUrls(stateForLogin = null) {
     const base = getPublicBaseUrl().replace(/\/$/, '')
     const webhookCallbackUrl = `${base}/webhooks/instagram`
-    const oauthRedirectUri = `${base}/auth/instagram/callback`
+    const oauthRedirectUri = resolveOauthRedirectUri()
     const facebookLoginRedirectUri = `${base}/auth/facebook/callback`
     const deauthorizeCallbackUrl = `${base}/auth/instagram/deauthorize`
     const dataDeletionRequestUrl = `${base}/auth/instagram/data-deletion`
     const loginStartUrl = `${base}/auth/instagram/login`
-
     const scopes = ig.scopes || DEFAULT_IG_SCOPES
-    let instagramLoginUrl = null
-    if (ig.appId) {
-      const params = new URLSearchParams({
-        client_id: ig.appId,
-        redirect_uri: oauthRedirectUri,
-        scope: scopes,
-        response_type: 'code',
-        state: ig.oauthState,
-      })
-      instagramLoginUrl = `https://www.instagram.com/oauth/authorize?${params.toString()}`
-    }
+    const state = stateForLogin || mintOauthState()
+    const instagramLoginUrl = buildLoginUrl(state)
 
     let facebookLoginDialogUrl = null
     if (ig.appId) {
       const params = new URLSearchParams({
         client_id: ig.appId,
         redirect_uri: facebookLoginRedirectUri,
-        state: ig.oauthState,
-        scope: 'pages_show_list,pages_messaging,instagram_basic,instagram_manage_messages,pages_manage_metadata,business_management',
+        state,
+        scope:
+          'pages_show_list,pages_messaging,instagram_basic,instagram_manage_messages,pages_manage_metadata,business_management',
         response_type: 'code',
       })
       facebookLoginDialogUrl = `https://www.facebook.com/${ig.apiVersion.replace(/^\/+|\/+$/g, '')}/dialog/oauth?${params.toString()}`
@@ -195,16 +314,18 @@ export function registerInstagramRoutes(app, deps) {
       instagramLoginUrl,
       facebookLoginDialogUrl,
       scopes,
+      oauthState: state,
     }
   }
 
-  async function igFetch(pathname, options = {}) {
+  async function igGraphFetch(pathname, options = {}, useInstagramHost = false) {
     if (!ig.accessToken) {
-      const error = new Error('INSTAGRAM_ACCESS_TOKEN is not configured')
+      const error = new Error('Instagram access token is not configured')
       error.code = 'NOT_CONFIGURED'
       throw error
     }
-    const response = await fetch(graphUrl(pathname), {
+    const base = useInstagramHost ? graphInstagramUrl(pathname) : graphUrl(pathname)
+    const response = await fetch(base, {
       ...options,
       headers: {
         Authorization: `Bearer ${ig.accessToken}`,
@@ -222,9 +343,20 @@ export function registerInstagramRoutes(app, deps) {
     return { ok: response.ok, status: response.status, body }
   }
 
+  function tokenStatus() {
+    if (!ig.accessToken) return 'disconnected'
+    if (!tokenExpiresAt) return 'connected'
+    const ms = new Date(tokenExpiresAt).getTime() - Date.now()
+    if (Number.isNaN(ms)) return 'connected'
+    if (ms <= 0) return 'expired'
+    if (ms < 7 * 24 * 60 * 60 * 1000) return 'expiring_soon'
+    return 'connected'
+  }
+
   function safeConfig() {
     syncMetaFromStore()
     const configured = Boolean(ig.accessToken && ig.igUserId)
+    // Reuse last minted state for display-only; generate fresh for actions via login-url endpoint
     const urls = publicUrls()
     return {
       apiVersion: ig.apiVersion,
@@ -232,10 +364,12 @@ export function registerInstagramRoutes(app, deps) {
       pageId: ig.pageId || null,
       testRecipientIgsid: ig.testRecipientIgsid || null,
       verifyToken: ig.verifyToken,
+      verifyTokenMasked: maskVerifyToken(ig.verifyToken),
       publicBaseUrl: urls.publicBaseUrl,
       callbackUrl: urls.webhookCallbackUrl,
       webhookCallbackUrl: urls.webhookCallbackUrl,
       oauthRedirectUri: urls.oauthRedirectUri,
+      oauthRedirectOverride: ig.oauthRedirectOverride || '',
       facebookLoginRedirectUri: urls.facebookLoginRedirectUri,
       deauthorizeCallbackUrl: urls.deauthorizeCallbackUrl,
       dataDeletionRequestUrl: urls.dataDeletionRequestUrl,
@@ -246,20 +380,39 @@ export function registerInstagramRoutes(app, deps) {
       appId: ig.appId || null,
       hasAppSecret: Boolean(ig.appSecret),
       appSecretMasked: maskToken(ig.appSecret),
-      oauthState: ig.oauthState,
+      oauthState: urls.oauthState,
       hasAccessToken: Boolean(ig.accessToken),
       accessTokenMasked: maskToken(ig.accessToken),
       connected: configured,
+      connectionStatus: tokenStatus(),
       connectedAt,
+      tokenExpiresAt,
+      tokenType,
       username:
         typeof connectedAccount?.username === 'string' ? connectedAccount.username : null,
       name: typeof connectedAccount?.name === 'string' ? connectedAccount.name : null,
+      accountType:
+        typeof connectedAccount?.account_type === 'string'
+          ? connectedAccount.account_type
+          : null,
+      profilePictureUrl:
+        typeof connectedAccount?.profile_picture_url === 'string'
+          ? connectedAccount.profile_picture_url
+          : null,
       webhookVerifiedAt,
       webhookPostsReceived,
       messagesSent,
       messagesReceived,
+      availableWebhookFields: store.OFFICIAL_WEBHOOK_FIELDS,
+      selectedWebhookFields,
+      webhookSubscribed,
+      webhookSubscribedAt,
+      webhookSubscribeError,
+      webhookSubscribedFields,
       recentOauthEvents: oauthEvents.slice(0, 8),
       recentPrivacyEvents: privacyEvents.slice(0, 8),
+      recentWebhookEvents: store.listWebhookEvents(12),
+      signatureVerificationRequired: Boolean(ig.appSecret),
     }
   }
 
@@ -278,6 +431,9 @@ export function registerInstagramRoutes(app, deps) {
     }
     if (typeof body.testRecipientIgsid === 'string') {
       ig.testRecipientIgsid = body.testRecipientIgsid.trim()
+    }
+    if (typeof body.oauthRedirectUri === 'string') {
+      ig.oauthRedirectOverride = body.oauthRedirectUri.trim()
     }
     if (typeof body.accessToken === 'string') {
       const next = body.accessToken.trim()
@@ -301,8 +457,10 @@ export function registerInstagramRoutes(app, deps) {
         .filter(Boolean)
         .join(',')
     }
-    if (typeof body.oauthState === 'string' && body.oauthState.trim()) {
-      ig.oauthState = body.oauthState.trim()
+    if (Array.isArray(body.selectedWebhookFields)) {
+      selectedWebhookFields = body.selectedWebhookFields.filter((f) =>
+        store.OFFICIAL_WEBHOOK_FIELDS.includes(String(f)),
+      )
     }
     if (
       typeof body.appId === 'string' ||
@@ -311,54 +469,16 @@ export function registerInstagramRoutes(app, deps) {
     ) {
       persistMetaApp()
     }
+    persistConnection()
   }
 
-  function parseInstagramWebhook(body) {
-    if (!body || body.object !== 'instagram') return
-    const entries = Array.isArray(body.entry) ? body.entry : []
-    for (const entry of entries) {
-      const messaging = Array.isArray(entry?.messaging) ? entry.messaging : []
-      for (const item of messaging) {
-        const text =
-          item?.message?.text ||
-          item?.message?.attachments?.[0]?.type ||
-          null
-        const from = item?.sender?.id || null
-        if (item?.message && !item?.message?.is_echo) {
-          messagesReceived += 1
-          pushEvent({
-            type: 'incoming_message',
-            sender: from,
-            messageText: typeof text === 'string' ? text : 'Instagram message',
-            direction: 'incoming',
-            payload: { channel: 'instagram', ...item },
-          })
-        } else if (item?.message?.is_echo) {
-          pushEvent({
-            type: 'outgoing_message',
-            recipient: from,
-            messageText: typeof text === 'string' ? text : 'Instagram echo',
-            direction: 'outgoing',
-            payload: { channel: 'instagram', ...item },
-          })
-        } else {
-          pushEvent({
-            type: 'raw_webhook',
-            messageText: 'Instagram webhook messaging event',
-            payload: { channel: 'instagram', ...item },
-          })
-        }
-      }
-
-      const changes = Array.isArray(entry?.changes) ? entry.changes : []
-      for (const change of changes) {
-        pushEvent({
-          type: 'raw_webhook',
-          messageText: `Instagram change field=${change?.field || 'unknown'}`,
-          payload: { channel: 'instagram', change },
-        })
-      }
+  function setExpiryFromSeconds(expiresIn) {
+    const seconds = Number(expiresIn)
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      tokenExpiresAt = null
+      return
     }
+    tokenExpiresAt = new Date(Date.now() + seconds * 1000).toISOString()
   }
 
   async function exchangeInstagramCode(code, redirectUri) {
@@ -401,6 +521,22 @@ export function registerInstagramRoutes(app, deps) {
     return { ok: response.ok, status: response.status, body }
   }
 
+  async function refreshLongLivedIgToken() {
+    const params = new URLSearchParams({
+      grant_type: 'ig_refresh_token',
+      access_token: ig.accessToken,
+    })
+    const response = await fetch(`https://graph.instagram.com/refresh_access_token?${params}`)
+    const text = await response.text()
+    let body = null
+    try {
+      body = text ? JSON.parse(text) : null
+    } catch {
+      body = { raw: text }
+    }
+    return { ok: response.ok, status: response.status, body }
+  }
+
   async function exchangeFacebookCode(code, redirectUri) {
     const params = new URLSearchParams({
       client_id: ig.appId,
@@ -418,6 +554,117 @@ export function registerInstagramRoutes(app, deps) {
     }
     return { ok: response.ok, status: response.status, body }
   }
+
+  async function fetchIgProfile() {
+    const me = await fetch(
+      `${graphInstagramUrl('/me')}?fields=id,username,name,account_type,profile_picture_url&access_token=${encodeURIComponent(ig.accessToken)}`,
+    )
+    const meBody = await me.json()
+    if (me.ok) {
+      connectedAccount = meBody
+      if (meBody?.id) ig.igUserId = String(meBody.id)
+      return meBody
+    }
+    // Fallback: Facebook Graph node
+    const fb = await igGraphFetch(
+      `/${ig.igUserId}?fields=id,username,name,profile_picture_url,account_type`,
+    )
+    if (fb.ok) {
+      connectedAccount = fb.body
+      return fb.body
+    }
+    return null
+  }
+
+  function parseInstagramWebhook(body) {
+    if (!body || body.object !== 'instagram') return
+    const entries = Array.isArray(body.entry) ? body.entry : []
+    for (const entry of entries) {
+      const messaging = Array.isArray(entry?.messaging) ? entry.messaging : []
+      for (const item of messaging) {
+        const mid = item?.message?.mid || item?.read?.mid || item?.delivery?.mids?.[0] || null
+        if (mid && !store.markMessageSeen(String(mid))) {
+          store.pushWebhookEvent({
+            kind: 'duplicate_skipped',
+            messageId: mid,
+          })
+          continue
+        }
+
+        if (item?.message && !item?.message?.is_echo) {
+          messagesReceived += 1
+          const text =
+            item?.message?.text ||
+            item?.message?.attachments?.[0]?.type ||
+            null
+          pushEvent({
+            type: 'incoming_message',
+            sender: item?.sender?.id || null,
+            messageId: mid,
+            messageText: typeof text === 'string' ? text : 'Instagram message',
+            direction: 'incoming',
+            payload: { channel: 'instagram', ...item },
+          })
+          store.pushWebhookEvent({
+            kind: 'incoming_message',
+            messageId: mid,
+            senderId: item?.sender?.id || null,
+            text: typeof text === 'string' ? text : null,
+          })
+        } else if (item?.read) {
+          pushEvent({
+            type: 'status_read',
+            sender: item?.sender?.id || null,
+            messageId: mid,
+            messageText: 'Instagram message read',
+            payload: { channel: 'instagram', ...item },
+          })
+          store.pushWebhookEvent({ kind: 'read', messageId: mid, senderId: item?.sender?.id })
+        } else if (item?.delivery) {
+          pushEvent({
+            type: 'status_delivered',
+            sender: item?.sender?.id || null,
+            messageId: mid,
+            messageText: 'Instagram message delivered',
+            payload: { channel: 'instagram', ...item },
+          })
+          store.pushWebhookEvent({
+            kind: 'delivery',
+            messageId: mid,
+            senderId: item?.sender?.id,
+          })
+        } else if (item?.message?.is_echo) {
+          pushEvent({
+            type: 'outgoing_message',
+            recipient: item?.recipient?.id || null,
+            messageId: mid,
+            messageText: item?.message?.text || 'Instagram echo',
+            direction: 'outgoing',
+            payload: { channel: 'instagram', ...item },
+          })
+        } else {
+          pushEvent({
+            type: 'raw_webhook',
+            messageText: 'Instagram webhook messaging event',
+            payload: { channel: 'instagram', ...item },
+          })
+          store.pushWebhookEvent({ kind: 'messaging_other', payloadKeys: Object.keys(item || {}) })
+        }
+      }
+
+      const changes = Array.isArray(entry?.changes) ? entry.changes : []
+      for (const change of changes) {
+        pushEvent({
+          type: 'raw_webhook',
+          messageText: `Instagram change field=${change?.field || 'unknown'}`,
+          payload: { channel: 'instagram', change },
+        })
+        store.pushWebhookEvent({ kind: 'change', field: change?.field || null })
+      }
+    }
+  }
+
+  // ---------- API routes ----------
 
   app.get('/api/instagram/config', (_req, res) => {
     res.json(safeConfig())
@@ -439,6 +686,34 @@ export function registerInstagramRoutes(app, deps) {
     res.json({ ok: true, config: safeConfig() })
   })
 
+  app.post('/api/instagram/oauth/login-url', (_req, res) => {
+    syncMetaFromStore()
+    const state = mintOauthState()
+    const loginUrl = buildLoginUrl(state)
+    if (!loginUrl) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Set Meta App ID in Playground settings first.',
+        config: safeConfig(),
+      })
+    }
+    pushOauthEvent({ kind: 'login_url_generated', redirect: resolveOauthRedirectUri() })
+    res.json({
+      ok: true,
+      loginUrl,
+      redirectUri: resolveOauthRedirectUri(),
+      state,
+      scopes: ig.scopes,
+      config: safeConfig(),
+    })
+  })
+
+  app.post('/api/instagram/verify-token/regenerate', (_req, res) => {
+    ig.verifyToken = store.regenerateVerifyToken()
+    persistConnection()
+    res.json({ ok: true, verifyToken: ig.verifyToken, config: safeConfig() })
+  })
+
   app.post('/api/instagram/connect', async (req, res) => {
     applyBody(req.body || {})
     if (!ig.accessToken || !ig.igUserId) {
@@ -450,20 +725,18 @@ export function registerInstagramRoutes(app, deps) {
     }
 
     try {
-      const result = await igFetch(
-        `/${ig.igUserId}?fields=id,username,name,profile_picture_url,account_type`,
-      )
-      if (!result.ok) {
-        return res.status(result.status).json({
+      const account = await fetchIgProfile()
+      if (!account) {
+        return res.status(400).json({
           ok: false,
-          error: result.body?.error?.message || 'Meta rejected these Instagram credentials',
-          meta: result.body,
+          error: 'Meta rejected these Instagram credentials',
           config: safeConfig(),
         })
       }
 
       connectedAt = nowIso()
-      connectedAccount = result.body || null
+      if (!tokenType) tokenType = 'long'
+      persistConnection()
 
       pushEvent({
         type: 'raw_webhook',
@@ -471,7 +744,7 @@ export function registerInstagramRoutes(app, deps) {
         payload: {
           source: 'instagram_connect',
           igUserId: ig.igUserId,
-          username: result.body?.username || null,
+          username: account?.username || null,
         },
       })
       broadcastSse({
@@ -483,7 +756,7 @@ export function registerInstagramRoutes(app, deps) {
       return res.json({
         ok: true,
         connected: true,
-        account: result.body,
+        account,
         config: safeConfig(),
         note: 'Live Meta Graph API response for Instagram User',
       })
@@ -502,6 +775,14 @@ export function registerInstagramRoutes(app, deps) {
     ig.pageId = ''
     connectedAt = null
     connectedAccount = null
+    tokenExpiresAt = null
+    tokenType = null
+    webhookSubscribed = null
+    webhookSubscribedAt = null
+    webhookSubscribeError = null
+    webhookSubscribedFields = []
+    store.clearConnection()
+    persistConnection()
     pushEvent({
       type: 'raw_webhook',
       messageText: 'Instagram integration disconnected',
@@ -520,24 +801,150 @@ export function registerInstagramRoutes(app, deps) {
       })
     }
     try {
-      const result = await igFetch(
-        `/${ig.igUserId}?fields=id,username,name,profile_picture_url,account_type`,
-      )
-      if (!result.ok) {
-        return res.status(result.status).json({
+      const account = await fetchIgProfile()
+      if (!account) {
+        return res.status(400).json({
           ok: false,
-          error: result.body?.error?.message || 'Meta API request failed',
-          meta: result.body,
+          error: 'Meta API request failed',
           config: safeConfig(),
         })
       }
       connectedAt = nowIso()
-      connectedAccount = result.body || null
-      return res.json({ ok: true, account: result.body, config: safeConfig() })
+      persistConnection()
+      return res.json({ ok: true, account, config: safeConfig() })
     } catch (err) {
       return res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Test failed',
+        config: safeConfig(),
+      })
+    }
+  })
+
+  app.post('/api/instagram/token/refresh', async (_req, res) => {
+    if (!ig.accessToken) {
+      return res.status(400).json({
+        ok: false,
+        error: 'No access token to refresh. Connect via Instagram Login first.',
+        config: safeConfig(),
+      })
+    }
+    try {
+      const refreshed = await refreshLongLivedIgToken()
+      if (!refreshed.ok || !refreshed.body?.access_token) {
+        return res.status(refreshed.status || 400).json({
+          ok: false,
+          error: refreshed.body?.error?.message || 'Token refresh failed',
+          meta: refreshed.body,
+          config: safeConfig(),
+        })
+      }
+      ig.accessToken = String(refreshed.body.access_token)
+      tokenType = 'long'
+      setExpiryFromSeconds(refreshed.body.expires_in)
+      persistConnection()
+      pushOauthEvent({ kind: 'token_refreshed', expiresAt: tokenExpiresAt })
+      return res.json({ ok: true, expiresAt: tokenExpiresAt, config: safeConfig() })
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Refresh failed',
+        config: safeConfig(),
+      })
+    }
+  })
+
+  app.get('/api/instagram/subscribe-webhooks', async (_req, res) => {
+    if (!ig.accessToken || !ig.igUserId) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Connect Instagram first.',
+        config: safeConfig(),
+      })
+    }
+    try {
+      const result = await igGraphFetch(`/${ig.igUserId}/subscribed_apps`, {}, true)
+      const data = Array.isArray(result.body?.data) ? result.body.data : []
+      const subscribed = result.ok && data.length > 0
+      webhookSubscribed = subscribed
+      webhookSubscribedAt = nowIso()
+      webhookSubscribeError = result.ok
+        ? null
+        : result.body?.error?.message || 'Check failed'
+      webhookSubscribedFields = data.flatMap((row) =>
+        Array.isArray(row?.subscribed_fields) ? row.subscribed_fields : [],
+      )
+      persistConnection()
+      return res.json({
+        ok: result.ok,
+        subscribed,
+        fields: webhookSubscribedFields,
+        meta: result.body,
+        config: safeConfig(),
+      })
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Check failed',
+        config: safeConfig(),
+      })
+    }
+  })
+
+  app.post('/api/instagram/subscribe-webhooks', async (req, res) => {
+    applyBody(req.body || {})
+    if (!ig.accessToken || !ig.igUserId) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Connect Instagram first.',
+        config: safeConfig(),
+      })
+    }
+    const fields =
+      selectedWebhookFields.length > 0 ? selectedWebhookFields : ['messages']
+    try {
+      const params = new URLSearchParams({
+        subscribed_fields: fields.join(','),
+      })
+      const result = await igGraphFetch(
+        `/${ig.igUserId}/subscribed_apps?${params}`,
+        { method: 'POST', body: '{}' },
+        true,
+      )
+      if (!result.ok) {
+        webhookSubscribed = false
+        webhookSubscribeError = result.body?.error?.message || 'Subscribe failed'
+        webhookSubscribedAt = nowIso()
+        persistConnection()
+        return res.status(result.status).json({
+          ok: false,
+          error: webhookSubscribeError,
+          meta: result.body,
+          config: safeConfig(),
+        })
+      }
+      webhookSubscribed = true
+      webhookSubscribeError = null
+      webhookSubscribedAt = nowIso()
+      webhookSubscribedFields = fields
+      persistConnection()
+      pushEvent({
+        type: 'raw_webhook',
+        messageText: `Instagram subscribed_apps fields=${fields.join(',')}`,
+        payload: { source: 'instagram_subscribe', fields },
+      })
+      return res.json({
+        ok: true,
+        subscribed: true,
+        fields,
+        meta: result.body,
+        config: safeConfig(),
+        note: 'Also enable the same fields under Meta App → Instagram → Webhooks.',
+      })
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Subscribe failed',
         config: safeConfig(),
       })
     }
@@ -562,13 +969,17 @@ export function registerInstagramRoutes(app, deps) {
     }
 
     try {
-      const result = await igFetch(`/${ig.igUserId}/messages`, {
-        method: 'POST',
-        body: JSON.stringify({
-          recipient: { id: to },
-          message: { text },
-        }),
-      })
+      const result = await igGraphFetch(
+        `/${ig.igUserId}/messages`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            recipient: { id: to },
+            message: { text },
+          }),
+        },
+        true,
+      )
       if (!result.ok) {
         return res.status(result.status).json({
           ok: false,
@@ -603,40 +1014,44 @@ export function registerInstagramRoutes(app, deps) {
     res.json({
       ok: true,
       connected: Boolean(ig.accessToken && ig.igUserId),
+      connectionStatus: tokenStatus(),
       webhookVerifiedAt,
       webhookPostsReceived,
       messagesSent,
       messagesReceived,
+      webhookSubscribed,
       callbackUrl: urls.webhookCallbackUrl,
       oauthRedirectUri: urls.oauthRedirectUri,
-      deauthorizeCallbackUrl: urls.deauthorizeCallbackUrl,
-      dataDeletionRequestUrl: urls.dataDeletionRequestUrl,
+      tokenExpiresAt,
     })
   })
 
-  // ---- Meta App Dashboard URLs + OAuth / privacy callbacks ----
+  // ---- OAuth / privacy callbacks ----
 
-  app.get('/auth/instagram/login', (req, res) => {
-    const urls = publicUrls()
-    if (!urls.instagramLoginUrl) {
+  app.get('/auth/instagram/login', (_req, res) => {
+    syncMetaFromStore()
+    const state = mintOauthState()
+    const loginUrl = buildLoginUrl(state)
+    if (!loginUrl) {
       return res.status(400).type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui;padding:2rem">
   <h1>Instagram Login not ready</h1>
-  <p>Set <strong>Meta App ID</strong> on Integrations (or META_APP_ID in server/.env), then try again.</p>
-  <p>Also set a public HTTPS tunnel base URL so the redirect URI is valid in Meta.</p>
+  <p>Set <strong>Meta App ID</strong> in Playground settings, then try again.</p>
+  <p>Also set a public HTTPS tunnel base URL (or custom OAuth Redirect URI).</p>
 </body></html>`)
     }
-    pushOauthEvent({ kind: 'login_start', redirect: urls.oauthRedirectUri })
+    pushOauthEvent({ kind: 'login_start', redirect: resolveOauthRedirectUri() })
     pushEvent({
       type: 'raw_webhook',
       messageText: 'Instagram Login started',
-      payload: { source: 'instagram_oauth_start', redirectUri: urls.oauthRedirectUri },
+      payload: { source: 'instagram_oauth_start', redirectUri: resolveOauthRedirectUri() },
     })
-    return res.redirect(302, urls.instagramLoginUrl)
+    return res.redirect(302, loginUrl)
   })
 
   app.get('/auth/instagram/callback', async (req, res) => {
-    const urls = publicUrls()
+    syncMetaFromStore()
+    const redirectUri = resolveOauthRedirectUri()
     const code = String(req.query.code || '').trim()
     const state = String(req.query.state || '').trim()
     const error = String(req.query.error || '').trim()
@@ -644,17 +1059,7 @@ export function registerInstagramRoutes(app, deps) {
     const errorDescription = String(req.query.error_description || '').trim()
 
     if (error) {
-      pushOauthEvent({
-        kind: 'oauth_error',
-        error,
-        errorReason,
-        errorDescription,
-      })
-      pushEvent({
-        type: 'raw_webhook',
-        messageText: `Instagram OAuth error: ${error}`,
-        payload: { source: 'instagram_oauth', error, errorReason, errorDescription },
-      })
+      pushOauthEvent({ kind: 'oauth_error', error, errorReason, errorDescription })
       return res.status(400).type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui;padding:2rem">
   <h1>Instagram Login failed</h1>
@@ -671,12 +1076,12 @@ export function registerInstagramRoutes(app, deps) {
 </body></html>`)
     }
 
-    if (state && state !== ig.oauthState) {
-      pushOauthEvent({ kind: 'state_mismatch', state })
+    if (!consumeOauthState(state)) {
+      pushOauthEvent({ kind: 'state_mismatch_or_expired', state: Boolean(state) })
       return res.status(400).type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui;padding:2rem">
-  <h1>State mismatch</h1>
-  <p>OAuth state did not match. Copy the redirect URI into Meta and retry Login.</p>
+  <h1>Invalid or expired OAuth state</h1>
+  <p>Start Login again from the lab (state is single-use and expires in 10 minutes).</p>
 </body></html>`)
     }
 
@@ -685,19 +1090,14 @@ export function registerInstagramRoutes(app, deps) {
       return res.status(400).type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui;padding:2rem">
   <h1>App secret required</h1>
-  <p>Code received. Save Meta App ID + App Secret on Integrations, then run Login again.</p>
-  <pre style="white-space:pre-wrap;word-break:break-all">code=${code.slice(0, 12)}…</pre>
+  <p>Save Meta App ID + App Secret in Playground settings, then run Login again.</p>
 </body></html>`)
     }
 
     try {
-      const short = await exchangeInstagramCode(code, urls.oauthRedirectUri)
+      const short = await exchangeInstagramCode(code, redirectUri)
       if (!short.ok) {
-        pushOauthEvent({
-          kind: 'token_exchange_failed',
-          status: short.status,
-          body: short.body,
-        })
+        pushOauthEvent({ kind: 'token_exchange_failed', status: short.status })
         return res.status(short.status).type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui;padding:2rem">
   <h1>Token exchange failed</h1>
@@ -718,34 +1118,26 @@ export function registerInstagramRoutes(app, deps) {
         if (ll.ok && ll.body?.access_token) {
           longLived = ll.body
           ig.accessToken = String(ll.body.access_token)
+          tokenType = 'long'
+          setExpiryFromSeconds(ll.body.expires_in)
         } else {
           ig.accessToken = String(shortToken)
-          pushOauthEvent({ kind: 'long_lived_failed', body: ll.body })
+          tokenType = 'short'
+          tokenExpiresAt = null
+          pushOauthEvent({ kind: 'long_lived_failed' })
         }
       }
 
-      if (userId) {
-        ig.igUserId = String(userId)
-      }
-
+      if (userId) ig.igUserId = String(userId)
       connectedAt = nowIso()
-      try {
-        const me = await fetch(
-          `${graphInstagramUrl('/me')}?fields=id,username,name,account_type&access_token=${encodeURIComponent(ig.accessToken)}`,
-        )
-        const meBody = await me.json()
-        if (me.ok) {
-          connectedAccount = meBody
-          if (meBody?.id) ig.igUserId = String(meBody.id)
-        }
-      } catch {
-        /* ignore profile fetch */
-      }
+      await fetchIgProfile()
+      persistConnection()
 
       pushOauthEvent({
         kind: 'oauth_success',
         userId: ig.igUserId,
         longLived: Boolean(longLived),
+        expiresAt: tokenExpiresAt,
       })
       pushEvent({
         type: 'raw_webhook',
@@ -762,8 +1154,8 @@ export function registerInstagramRoutes(app, deps) {
       return res.type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui;padding:2rem">
   <h1>Instagram Login OK</h1>
-  <p>Token stored in lab memory. Open Integrations to see @${connectedAccount?.username || ig.igUserId || 'account'}.</p>
-  <p><a href="/">Back to lab</a></p>
+  <p>Connected @${connectedAccount?.username || ig.igUserId || 'account'}. Token stored encrypted on disk.</p>
+  <p><a href="/">Back to lab → Integrations</a></p>
 </body></html>`)
     } catch (err) {
       pushOauthEvent({
@@ -779,8 +1171,10 @@ export function registerInstagramRoutes(app, deps) {
   })
 
   app.get('/auth/facebook/callback', async (req, res) => {
+    syncMetaFromStore()
     const urls = publicUrls()
     const code = String(req.query.code || '').trim()
+    const state = String(req.query.state || '').trim()
     const error = String(req.query.error || '').trim()
     if (error) {
       pushOauthEvent({ kind: 'facebook_oauth_error', error })
@@ -790,20 +1184,23 @@ export function registerInstagramRoutes(app, deps) {
   <p>${error}</p>
 </body></html>`)
     }
-    if (!code) {
-      return res.status(400).send('Missing code')
+    if (!consumeOauthState(state) && state) {
+      // Facebook dialog may reuse state minted with login URL; allow missing map if empty state
+      if (state) {
+        pushOauthEvent({ kind: 'facebook_state_mismatch' })
+      }
     }
+    if (!code) return res.status(400).send('Missing code')
     if (!ig.appId || !ig.appSecret) {
       return res.status(400).type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui;padding:2rem">
   <h1>App credentials required</h1>
-  <p>Save Meta App ID + Secret, then retry Facebook Login.</p>
 </body></html>`)
     }
     try {
       const token = await exchangeFacebookCode(code, urls.facebookLoginRedirectUri)
       if (!token.ok || !token.body?.access_token) {
-        pushOauthEvent({ kind: 'facebook_token_failed', body: token.body })
+        pushOauthEvent({ kind: 'facebook_token_failed' })
         return res.status(token.status || 400).type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui;padding:2rem">
   <h1>Facebook token exchange failed</h1>
@@ -811,13 +1208,11 @@ export function registerInstagramRoutes(app, deps) {
 </body></html>`)
       }
       ig.accessToken = String(token.body.access_token)
+      tokenType = 'short'
+      setExpiryFromSeconds(token.body.expires_in)
       connectedAt = nowIso()
+      persistConnection()
       pushOauthEvent({ kind: 'facebook_oauth_success' })
-      pushEvent({
-        type: 'raw_webhook',
-        messageText: 'Facebook Login OAuth success (use for Page / IG Messaging tokens)',
-        payload: { source: 'facebook_oauth' },
-      })
       return res.type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui;padding:2rem">
   <h1>Facebook Login OK</h1>
@@ -830,6 +1225,7 @@ export function registerInstagramRoutes(app, deps) {
   })
 
   app.post('/auth/instagram/deauthorize', (req, res) => {
+    syncMetaFromStore()
     const signed = String(req.body?.signed_request || req.query.signed_request || '')
     const parsed = parseSignedRequest(signed, ig.appSecret)
     pushPrivacyEvent({
@@ -839,55 +1235,31 @@ export function registerInstagramRoutes(app, deps) {
       signatureVerified: parsed.signatureVerified || false,
       error: parsed.error || null,
     })
-    pushEvent({
-      type: 'raw_webhook',
-      messageText: 'Instagram / Facebook deauthorize callback',
-      payload: {
-        source: 'instagram_deauthorize',
-        userId: parsed.data?.user_id || null,
-        ok: parsed.ok,
-      },
-    })
-    // Meta expects 200; clear local token if same user
     if (parsed.ok && parsed.data?.user_id && String(parsed.data.user_id) === String(ig.igUserId)) {
       ig.accessToken = ''
       connectedAt = null
       connectedAccount = null
+      store.clearConnection()
       broadcastSse({ kind: 'instagram_connection', connected: false, connectedAt: null })
     }
     res.status(200).json({ ok: true })
   })
 
   app.post('/auth/instagram/data-deletion', (req, res) => {
+    syncMetaFromStore()
     const signed = String(req.body?.signed_request || req.query.signed_request || '')
     const parsed = parseSignedRequest(signed, ig.appSecret)
     const confirmationCode = `igdel_${crypto.randomBytes(8).toString('hex')}`
     const urls = publicUrls()
     const statusUrl = `${urls.publicBaseUrl}/auth/instagram/data-deletion/status?code=${confirmationCode}`
-
     pushPrivacyEvent({
       kind: 'data_deletion',
       ok: parsed.ok,
       userId: parsed.data?.user_id || null,
       confirmationCode,
       signatureVerified: parsed.signatureVerified || false,
-      error: parsed.error || null,
     })
-    pushEvent({
-      type: 'raw_webhook',
-      messageText: 'Instagram data deletion request',
-      payload: {
-        source: 'instagram_data_deletion',
-        userId: parsed.data?.user_id || null,
-        confirmationCode,
-      },
-    })
-
-    // Meta expects JSON with url + confirmation_code
-    res.status(200).json({
-      url: statusUrl,
-      confirmation_code: confirmationCode,
-    })
+    res.status(200).json({ url: statusUrl, confirmation_code: confirmationCode })
   })
 
   app.get('/auth/instagram/data-deletion/status', (req, res) => {
@@ -899,7 +1271,7 @@ export function registerInstagramRoutes(app, deps) {
 <html><body style="font-family:system-ui;padding:2rem">
   <h1>Data deletion status</h1>
   <p>Confirmation code: <code>${code || '(none)'}</code></p>
-  <p>Status: ${match ? 'Received by WhatsApp Cloud Lab (playground – no production user data stored).' : 'Unknown code'}</p>
+  <p>Status: ${match ? 'Received by WhatsApp Cloud Lab (playground - no production user data stored).' : 'Unknown code'}</p>
 </body></html>`)
   })
 
@@ -910,11 +1282,13 @@ export function registerInstagramRoutes(app, deps) {
 
     if (mode === 'subscribe' && token && token === ig.verifyToken) {
       webhookVerifiedAt = nowIso()
+      persistConnection()
       pushEvent({
         type: 'webhook_verification',
         messageText: 'Instagram webhook verified by Meta',
         payload: { channel: 'instagram', mode, challengeReturned: true },
       })
+      store.pushWebhookEvent({ kind: 'verification', ok: true })
       broadcastSse({ kind: 'instagram_health', webhookVerifiedAt })
       return res.status(200).send(challenge)
     }
@@ -927,27 +1301,46 @@ export function registerInstagramRoutes(app, deps) {
   })
 
   app.post('/webhooks/instagram', (req, res) => {
+    syncMetaFromStore()
+    const sig = verifyHubSignature(req, ig.appSecret)
+    if (ig.appSecret && !sig.ok) {
+      console.warn('[instagram webhook] signature rejected', sig.reason)
+      store.pushWebhookEvent({ kind: 'signature_rejected', reason: sig.reason })
+      return res.sendStatus(403)
+    }
+
+    // Acknowledge quickly; process asynchronously
     res.sendStatus(200)
     webhookPostsReceived += 1
-    try {
-      const body = req.body
-      console.log('[instagram webhook] POST', {
-        object: body?.object || null,
-        entryCount: Array.isArray(body?.entry) ? body.entry.length : 0,
-        totalPosts: webhookPostsReceived,
-      })
-      pushEvent({
-        type: 'raw_webhook',
-        payload: body,
-        messageText: `Instagram webhook POST (${body?.object || 'unknown'})`,
-      })
-      parseInstagramWebhook(body)
-    } catch (err) {
-      console.error(
-        '[instagram webhook] parse error',
-        err instanceof Error ? err.message : err,
-      )
-    }
+
+    setImmediate(() => {
+      try {
+        const body = req.body
+        console.log('[instagram webhook] POST', {
+          object: body?.object || null,
+          entryCount: Array.isArray(body?.entry) ? body.entry.length : 0,
+          totalPosts: webhookPostsReceived,
+          signatureOk: sig.ok || !ig.appSecret,
+        })
+        pushEvent({
+          type: 'raw_webhook',
+          payload: body,
+          messageText: `Instagram webhook POST (${body?.object || 'unknown'})`,
+        })
+        store.pushWebhookEvent({
+          kind: 'post_received',
+          object: body?.object || null,
+          entries: Array.isArray(body?.entry) ? body.entry.length : 0,
+        })
+        parseInstagramWebhook(body)
+        broadcastSse({ kind: 'instagram_webhook', webhookPostsReceived })
+      } catch (err) {
+        console.error(
+          '[instagram webhook] parse error',
+          err instanceof Error ? err.message : err,
+        )
+      }
+    })
   })
 
   return { safeConfig }

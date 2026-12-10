@@ -67,37 +67,64 @@ cloudflared tunnel --url http://localhost:3001
 ngrok http 3001
 ```
 
-1. Open **Integrations**. The top card shows both callback URLs, verify tokens, and **Public base URL**.
-2. Paste the tunnel https origin into **Public base URL** and click **Save** (or set `PUBLIC_BASE_URL` in `server/.env`).
-3. Copy WhatsApp / Instagram callbacks into Meta Developer Console webhooks.
-4. In Meta → Instagram webhooks: subscribe object `instagram`, field `messages` (and WhatsApp `messages` too).
-5. Open sidebar **Playground settings** and save Meta App ID + App Secret (and any custom key/value options). These persist in `server/data/playground-settings.json` - not `.env`.
-6. On Integrations → **Login, redirect & privacy URLs**, copy:
-   - Valid OAuth Redirect URI → Instagram Login
-   - Facebook Login Redirect URI → Facebook Login settings
-   - Deauthorize Callback URL
-   - Data Deletion Request URL
-7. Use **Open Instagram Login** (or paste a Page token under Connect Instagram).
-8. Send a WhatsApp message or Instagram DM and watch **Webhook events**.
+### End-to-end Instagram Messaging setup
+
+1. Start a tunnel and **open the lab UI through that HTTPS URL** (callbacks/OAuth use the hosted origin automatically).
+2. **Playground settings**: save Meta App ID + App Secret.
+3. **Integrations** shows **Hosted as (auto)** - no need to paste a public base URL.
+4. Section **2. Instagram Login**: copy **OAuth Redirect URI** into Meta → Instagram → Valid OAuth Redirect URIs.
+5. Section **3. Generate Login URL**: click Generate, copy Login URL (or Open Instagram Login).
+6. Complete Instagram Login in the browser. Lab stores an encrypted long-lived token + account profile.
+7. Section **5. Webhook configuration**: copy Callback URL + Verify Token into Meta → Instagram → Webhooks.
+8. In Meta, subscribe object `instagram` and field `messages` (plus any others you need).
+9. Section **6. Webhook subscriptions**: select fields → **Subscribe on Meta** (`/{ig-user-id}/subscribed_apps`).
+10. Send a DM to the connected Instagram Professional account. Watch **Webhook events** / Chat.
+
+### Meta Developer Dashboard checklist
+
+| Meta field | Lab value |
+| --- | --- |
+| App ID / App Secret | Playground settings |
+| Valid OAuth Redirect URI | Integrations §2 (copy button) |
+| Instagram Login URL | Integrations §3 (Generate) |
+| Webhook callback URL | `{PUBLIC_BASE}/webhooks/instagram` |
+| Webhook verify token | Integrations §5 (Copy / Regenerate) |
+| Webhook object / fields | `instagram` + `messages` (etc.) |
+
+### Testing OAuth
+
+1. Generate Login URL (fresh `state`).
+2. Complete Login → success page → Integrations shows username + token expiry.
+3. **Refresh long-lived token** should extend expiry.
+4. **Disconnect** clears encrypted token from `server/data/instagram-connection.json`.
+
+### Testing webhooks
+
+1. Meta GET verify must return challenge (status Verified in §5).
+2. With App Secret set, POST requires valid `X-Hub-Signature-256` (invalid signatures → 403).
+3. Duplicate `mid` values are skipped (dedupe).
+4. POST returns 200 immediately; parsing runs asynchronously.
+
+### App Review (Meta)
+
+Production public messaging usually needs Meta App Review for Instagram permissions such as `instagram_business_manage_messages`. This lab works in Development mode with roles/testers on your Meta app.
 
 ## Playground settings (sidebar)
-
-Use the UI for lab config. Env vars are optional first-boot seeds only.
 
 | Setting | Where |
 | --- | --- |
 | Meta App ID / Secret / IG scopes | Sidebar → Playground settings |
-| Custom key/value options | Same page (extensible bag) |
+| Custom key/value options | Same page |
 | Persist file | `server/data/playground-settings.json` (gitignored) |
+| Encrypted IG token | `server/data/instagram-connection.json` |
+| Token encryption key | `server/data/instagram-token.key` or `PLAYGROUND_TOKEN_KEY` |
 
 ## Instagram Login URLs (Meta App Dashboard)
-
-All built from **Public base URL** on Integrations:
 
 | Meta field | Lab path |
 | --- | --- |
 | Webhook callback | `/webhooks/instagram` |
-| Instagram OAuth redirect | `/auth/instagram/callback` |
+| Instagram OAuth redirect | `/auth/instagram/callback` (or override in §2) |
 | Facebook Login redirect | `/auth/facebook/callback` |
 | Deauthorize callback | `/auth/instagram/deauthorize` |
 | Data deletion request | `/auth/instagram/data-deletion` |
@@ -124,14 +151,20 @@ All built from **Public base URL** on Integrations:
 | GET | `/api/whatsapp/health` | Backend + optional Graph check |
 | POST | `/api/whatsapp/test-connection` | Live Meta phone lookup |
 | GET/POST | `/api/playground/settings` | Meta App + custom playground options (disk) |
-| GET/POST | `/api/instagram/config` | Instagram safe config (App fields sync from playground) |
-| POST | `/api/instagram/connect` | Page/token connect + live IG user lookup |
+| GET/POST | `/api/instagram/config` | Instagram safe config (no secrets) |
+| POST | `/api/instagram/oauth/login-url` | Mint CSRF state + Login URL |
+| POST | `/api/instagram/verify-token/regenerate` | New webhook verify token |
+| POST | `/api/instagram/token/refresh` | Refresh long-lived IG token |
+| GET/POST | `/api/instagram/subscribe-webhooks` | Check / subscribe webhook fields |
+| POST | `/api/instagram/connect` | Token connect + live IG profile |
+| POST | `/api/instagram/disconnect` | Clear encrypted connection |
+| POST | `/api/instagram/test-connection` | Live profile lookup |
 | GET | `/auth/instagram/login` | Redirect into Instagram Login |
-| GET | `/auth/instagram/callback` | OAuth code → short/long-lived token |
+| GET | `/auth/instagram/callback` | OAuth code → long-lived token |
 | GET | `/auth/facebook/callback` | Facebook Login code → user token |
 | POST | `/auth/instagram/deauthorize` | Meta deauthorize callback |
 | POST | `/auth/instagram/data-deletion` | Meta data deletion callback |
-| GET/POST | `/webhooks/instagram` | Instagram webhook verify + receive |
+| GET/POST | `/webhooks/instagram` | Verify + signed receive (async) |
 
 Chat memory is stored in `server/data/chat-memory.json` (per phone, survives restart).
 Default Slotani product knowledge is prefilled from `server/slotaniKnowledge.js` and saved to `server/data/knowledge-document.txt`.

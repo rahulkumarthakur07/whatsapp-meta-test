@@ -1,9 +1,17 @@
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, '') || ''
 
+/** Tell the API which public origin the UI is hosted on (tunnel / localhost). */
+function labPublicOrigin() {
+  if (typeof window === 'undefined' || !window.location?.origin) return ''
+  return window.location.origin.replace(/\/$/, '')
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const origin = labPublicOrigin()
   const response = await fetch(`${API_BASE}${path}`, {
     headers: {
       'Content-Type': 'application/json',
+      ...(origin ? { 'X-Lab-Public-Origin': origin } : {}),
       ...(init?.headers || {}),
     },
     ...init,
@@ -31,10 +39,12 @@ export type InstagramSafeConfig = {
   pageId: string | null
   testRecipientIgsid: string | null
   verifyToken: string
+  verifyTokenMasked?: string | null
   publicBaseUrl: string
   callbackUrl: string
   webhookCallbackUrl?: string
   oauthRedirectUri?: string
+  oauthRedirectOverride?: string
   facebookLoginRedirectUri?: string
   deauthorizeCallbackUrl?: string
   dataDeletionRequestUrl?: string
@@ -49,15 +59,28 @@ export type InstagramSafeConfig = {
   hasAccessToken: boolean
   accessTokenMasked: string | null
   connected: boolean
+  connectionStatus?: 'disconnected' | 'connected' | 'expired' | 'expiring_soon'
   connectedAt: string | null
+  tokenExpiresAt?: string | null
+  tokenType?: 'short' | 'long' | null
   username: string | null
   name: string | null
+  accountType?: string | null
+  profilePictureUrl?: string | null
   webhookVerifiedAt: string | null
   webhookPostsReceived: number
   messagesSent: number
   messagesReceived: number
+  availableWebhookFields?: string[]
+  selectedWebhookFields?: string[]
+  webhookSubscribed?: boolean | null
+  webhookSubscribedAt?: string | null
+  webhookSubscribeError?: string | null
+  webhookSubscribedFields?: string[]
   recentOauthEvents?: Array<Record<string, unknown>>
   recentPrivacyEvents?: Array<Record<string, unknown>>
+  recentWebhookEvents?: Array<Record<string, unknown>>
+  signatureVerificationRequired?: boolean
 }
 
 export type SafeConfig = {
@@ -67,6 +90,7 @@ export type SafeConfig = {
   testRecipient: string | null
   verifyToken: string
   publicBaseUrl: string
+  publicBaseUrlSource?: string
   callbackUrl: string
   instagramCallbackUrl?: string
   instagram?: InstagramSafeConfig
@@ -332,10 +356,54 @@ export const api = {
     apiVersion?: string
     testRecipientIgsid?: string
     accessToken?: string
+    oauthRedirectUri?: string
+    selectedWebhookFields?: string[]
   }) =>
     request<{ ok: boolean; config: InstagramSafeConfig }>('/api/instagram/config', {
       method: 'POST',
       body: JSON.stringify(body),
+    }),
+  generateInstagramLoginUrl: () =>
+    request<{
+      ok: boolean
+      loginUrl?: string
+      redirectUri?: string
+      state?: string
+      scopes?: string
+      error?: string
+      config?: InstagramSafeConfig
+    }>('/api/instagram/oauth/login-url', { method: 'POST', body: '{}' }),
+  regenerateInstagramVerifyToken: () =>
+    request<{ ok: boolean; verifyToken?: string; config: InstagramSafeConfig }>(
+      '/api/instagram/verify-token/regenerate',
+      { method: 'POST', body: '{}' },
+    ),
+  refreshInstagramToken: () =>
+    request<{
+      ok: boolean
+      expiresAt?: string | null
+      error?: string
+      config?: InstagramSafeConfig
+    }>('/api/instagram/token/refresh', { method: 'POST', body: '{}' }),
+  checkInstagramWebhookSubscription: () =>
+    request<{
+      ok: boolean
+      subscribed?: boolean
+      fields?: string[]
+      error?: string
+      config?: InstagramSafeConfig
+    }>('/api/instagram/subscribe-webhooks'),
+  subscribeInstagramWebhooks: (body?: { selectedWebhookFields?: string[] }) =>
+    request<{
+      ok: boolean
+      subscribed?: boolean
+      fields?: string[]
+      note?: string
+      error?: string
+      config?: InstagramSafeConfig
+    }>('/api/instagram/subscribe-webhooks', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
     }),
   disconnectInstagram: () =>
     request<{ ok: boolean; connected: boolean; config: InstagramSafeConfig }>(
