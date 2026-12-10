@@ -1266,7 +1266,7 @@ function bindAutoReply() {
     const groqApiKey = String(fd.get('groqApiKey') || '').trim()
     const geminiApiKey = String(fd.get('geminiApiKey') || '').trim()
     const aiProviderRaw = String(fd.get('aiProvider') || state.config?.aiProvider || 'gemini')
-    const aiProvider =
+    const aiProvider: 'groq' | 'gemini' | 'ollama' =
       aiProviderRaw === 'ollama' || aiProviderRaw === 'groq' || aiProviderRaw === 'gemini'
         ? aiProviderRaw
         : 'gemini'
