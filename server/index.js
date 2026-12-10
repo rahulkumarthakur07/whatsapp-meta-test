@@ -2996,20 +2996,54 @@ app.post('/webhooks/whatsapp', (req, res) => {
   }
 })
 
-app.get('/', (_req, res) => {
+app.get('/api', (_req, res) => {
   res.json({
     service: 'whatsapp-meta-test-server',
     health: '/api/whatsapp/health',
     instagramHealth: '/api/instagram/health',
     webhook: '/webhooks/whatsapp',
     instagramWebhook: '/webhooks/instagram',
+    publicBase: '/api/lab/public-base',
   })
 })
+
+/**
+ * Production (Render Web Service): one process serves API + built Vite UI.
+ * Local `npm run dev:all` still uses Vite :5173 with a proxy to this server.
+ */
+const DIST_DIR = path.join(__dirname, '..', 'dist')
+const hasUiBuild = fs.existsSync(path.join(DIST_DIR, 'index.html'))
+
+if (hasUiBuild) {
+  app.use(express.static(DIST_DIR, { index: false, fallthrough: true }))
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next()
+    const p = req.path || ''
+    if (p.startsWith('/api') || p.startsWith('/webhooks') || p.startsWith('/auth')) {
+      return next()
+    }
+    res.sendFile(path.join(DIST_DIR, 'index.html'))
+  })
+  console.log(`[ui] Serving Vite build from ${DIST_DIR}`)
+} else {
+  app.get('/', (_req, res) => {
+    res.json({
+      service: 'whatsapp-meta-test-server',
+      note: 'UI build not found. Run npm run build at repo root for production, or use Vite on :5173 locally.',
+      health: '/api/whatsapp/health',
+      instagramHealth: '/api/instagram/health',
+      webhook: '/webhooks/whatsapp',
+      instagramWebhook: '/webhooks/instagram',
+    })
+  })
+  console.warn(`[ui] No dist/index.html at ${DIST_DIR} - API-only mode`)
+}
 
 app.listen(PORT, () => {
   console.log(`WhatsApp / Instagram test server listening on http://localhost:${PORT}`)
   console.log(`WhatsApp webhook: http://localhost:${PORT}/webhooks/whatsapp`)
   console.log(`Instagram webhook: http://localhost:${PORT}/webhooks/instagram`)
+  console.log(`UI build: ${hasUiBuild ? 'yes' : 'no (API only)'}`)
   console.log(`WhatsApp configured: ${Boolean(config.accessToken && config.phoneNumberId)}`)
   console.log(
     `Instagram configured: ${Boolean(instagramApi.safeConfig().hasAccessToken && instagramApi.safeConfig().igUserId)}`,

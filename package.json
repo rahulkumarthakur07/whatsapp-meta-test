@@ -8,8 +8,13 @@
     "dev:server": "npm --prefix server run dev",
     "dev:all": "concurrently -k -n server,web -c teal,cyan \"npm run dev:server\" \"npm run dev\"",
     "build": "tsc && vite build",
+    "build:render": "npm install && npm --prefix server install && npm run build",
     "preview": "vite preview",
+    "start": "npm --prefix server start",
     "start:server": "npm --prefix server start"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "devDependencies": {
     "concurrently": "^9.2.1",

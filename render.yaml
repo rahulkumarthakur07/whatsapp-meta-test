@@ -1,0 +1,29 @@
+# Render Blueprint: one Web Service for API + UI + Meta webhooks.
+# Dashboard: New → Blueprint → connect this repo, or copy Build/Start into an existing Web Service.
+#
+# Important: use a Web Service (not a Static Site).
+# Static Site cannot run Express, so /api and /webhooks return 404 / HTML.
+
+services:
+  - type: web
+    name: whatsapp-meta-test
+    runtime: node
+    plan: free
+    region: singapore
+    rootDir: .
+    buildCommand: npm run build:render
+    startCommand: npm start
+    healthCheckPath: /api/whatsapp/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: META_APP_ID
+        sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: INSTAGRAM_VERIFY_TOKEN
+        sync: false
+      - key: PLAYGROUND_TOKEN_KEY
+        generateValue: true

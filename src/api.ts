@@ -18,11 +18,25 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   })
 
   const text = await response.text()
+  const contentType = response.headers.get('content-type') || ''
+  const looksHtml =
+    contentType.includes('text/html') || /^\s*<(!doctype|html|head|body)\b/i.test(text || '')
+
+  if (looksHtml) {
+    throw new Error(
+      response.status === 404 || !response.ok
+        ? `API route missing (${response.status} ${path}). On Render use a Web Service (not Static Site) so Express serves /api and /webhooks.`
+        : `Got HTML instead of JSON from ${path}. Redeploy as a Render Web Service with start command: npm start`,
+    )
+  }
+
   let data: unknown = null
   try {
     data = text ? JSON.parse(text) : null
   } catch {
-    data = { raw: text }
+    throw new Error(
+      `Invalid JSON from ${path} (${response.status}). Body starts with: ${String(text || '').slice(0, 80)}`,
+    )
   }
 
   if (!response.ok) {

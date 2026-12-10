@@ -57,6 +57,36 @@ Open http://localhost:5173
 
 Vite proxies `/api`, `/webhooks`, and `/auth` to the Express server.
 
+## Deploy on Render (production / Meta webhooks)
+
+**Use a Web Service, not a Static Site.**
+
+A Static Site only uploads the Vite HTML/JS. It cannot run Express.
+That is why Meta webhook verify fails and **Use this site domain** returns empty/invalid JSON: `/api/*` and `/webhooks/*` never reach Node.
+
+| Setting | Value |
+| --- | --- |
+| Type | **Web Service** |
+| Runtime | Node |
+| Build command | `npm run build:render` |
+| Start command | `npm start` |
+| Health check path | `/api/whatsapp/health` |
+
+Optional Blueprint file: `render.yaml` in this repo.
+
+Env vars to set on Render:
+
+```env
+NODE_ENV=production
+PUBLIC_BASE_URL=https://yetiwize.com
+META_APP_ID=
+META_APP_SECRET=
+INSTAGRAM_VERIFY_TOKEN=mero_instagram_webhook_secret_2026
+```
+
+After deploy, open `https://your-host/api/whatsapp/health` - you must see JSON.
+Then open the lab → Instagram → **Use this site domain**, and retry Meta webhook verify.
+
 ## Webhook with Cloudflare / ngrok
 
 ```bash
