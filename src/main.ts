@@ -1,0 +1,2410 @@
+import './style.css'
+import {
+  api,
+  openEventStream,
+  type AiActivityEntry,
+  type ConversationSummary,
+  type HealthResponse,
+  type InstagramSafeConfig,
+  type SafeConfig,
+  type StoredEvent,
+} from './api'
+
+type Section =
+  | 'overview'
+  | 'integrations'
+  | 'autoReply'
+  | 'aiActivity'
+  | 'config'
+  | 'send'
+  | 'messages'
+  | 'events'
+  | 'webhook'
+
+const SECTION_META: Record<Section, { title: string; subtitle: string }> = {
+  overview: {
+    title: 'Overview',
+    subtitle: 'Connection status and recent activity from your local Meta playground.',
+  },
+  integrations: {
+    title: 'Integrations',
+    subtitle: 'Connect WhatsApp Cloud API so this lab can send and receive real messages.',
+  },
+  autoReply: {
+    title: 'Auto-reply',
+    subtitle: 'Knowledge + AI provider. Booking questions call live Slotani QA public APIs.',
+  },
+  aiActivity: {
+    title: 'AI activity',
+    subtitle: 'See each AI question, Slotani API call, API response, and final WhatsApp reply.',
+  },
+  config: {
+    title: 'API configuration',
+    subtitle: 'Credentials stay on the Express server. The browser never holds the access token.',
+  },
+  send: {
+    title: 'Send message',
+    subtitle: 'Calls Meta WhatsApp Cloud API through the local backend.',
+  },
+  messages: {
+    title: 'Chat',
+    subtitle: 'Live conversation from real Meta sends and webhook receives.',
+  },
+  events: {
+    title: 'Webhook events',
+    subtitle: 'Live log of verification, messages, and delivery statuses.',
+  },
+  webhook: {
+    title: 'Webhook setup',
+    subtitle: 'Point Meta at your ngrok URL so inbound messages reach this machine.',
+  },
+}
+
+const state = {
+  section: 'overview' as Section,
+  config: null as SafeConfig | null,
+  health: null as HealthResponse | null,
+  events: [] as StoredEvent[],
+  conversations: [] as ConversationSummary[],
+  aiActivities: [] as AiActivityEntry[],
+  aiTools: [] as string[],
+  selectedAiActivityId: '' as string,
+  selectedChatPhone: '' as string,
+  selectedMemoryCount: 0,
+  loading: false,
+  showConnectForm: false,
+  showIgConnectForm: false,
+  toastTimer: 0 as number | ReturnType<typeof setTimeout>,
+}
+
+function normalizePhone(value: string | null | undefined) {
+  return String(value || '').replace(/\D/g, '')
+}
+
+const app = document.querySelector<HTMLDivElement>('#app')!
+
+function escapeHtml(value: string) {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+}
+
+function formatTime(iso: string | null | undefined) {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString()
+}
+
+function formatChatTime(iso: string | null | undefined) {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+function peerPhoneFromEvents(events: StoredEvent[]) {
+  for (const event of events) {
+    if (event.type === 'incoming_message' && event.sender) return normalizePhone(event.sender)
+    if (event.type === 'outgoing_message' && event.recipient) return normalizePhone(event.recipient)
+  }
+  return normalizePhone(state.config?.testRecipient) || null
+}
+
+function contactPhoneForEvent(event: StoredEvent) {
+  if (event.type === 'incoming_message') return normalizePhone(event.sender)
+  if (event.type === 'outgoing_message') return normalizePhone(event.recipient)
+  if (event.direction === 'incoming') return normalizePhone(event.sender)
+  return normalizePhone(event.recipient)
+}
+
+function buildConversationsFromEvents(events: StoredEvent[]): ConversationSummary[] {
+  const map = new Map<string, ConversationSummary>()
+  for (const event of events) {
+    if (event.type !== 'incoming_message' && event.type !== 'outgoing_message') continue
+    const phone = contactPhoneForEvent(event)
+    if (!phone) continue
+    const current = map.get(phone) || {
+      phone,
+      lastText: null,
+      lastAt: null,
+      count: 0,
+      memoryCount: 0,
+    }
+    current.count += 1
+    if (!current.lastAt || event.timestamp >= current.lastAt) {
+      current.lastAt = event.timestamp
+      current.lastText = event.messageText
+    }
+    map.set(phone, current)
+  }
+  return [...map.values()].sort((a, b) => String(b.lastAt || '').localeCompare(String(a.lastAt || '')))
+}
+
+function toast(message: string, kind: 'ok' | 'err' = 'ok') {
+  const host = document.querySelector('.toast-host')
+  if (!host) return
+  const el = document.createElement('div')
+  el.className = `toast${kind === 'err' ? ' err' : ''}`
+  el.textContent = message
+  host.appendChild(el)
+  setTimeout(() => el.remove(), 4200)
+}
+
+function statusBadge(ok: boolean | null, okLabel: string, badLabel: string, pendingLabel = 'Unknown') {
+  if (ok === true) return `<span class="badge ok">${escapeHtml(okLabel)}</span>`
+  if (ok === false) return `<span class="badge err">${escapeHtml(badLabel)}</span>`
+  return `<span class="badge warn">${escapeHtml(pendingLabel)}</span>`
+}
+
+function conversationEvents(events: StoredEvent[], phone?: string) {
+  const wanted = normalizePhone(phone)
+  return events
+    .filter((e) => {
+      if (
+        !(
+          e.type === 'incoming_message' ||
+          e.type === 'outgoing_message' ||
+          (e.direction === 'incoming' && e.messageText)
+        )
+      ) {
+        return false
+      }
+      if (!wanted) return true
+      return contactPhoneForEvent(e) === wanted
+    })
+    .slice()
+    .reverse()
+}
+
+function recentActivity(events: StoredEvent[]) {
+  return events.slice(0, 8)
+}
+
+function eventPill(type: string) {
+  if (type === 'status_failed' || type === 'api_error') return 'pill red'
+  if (type.startsWith('status_') || type === 'webhook_verification') return 'pill'
+  return 'pill gray'
+}
+
+async function copyText(value: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(value)
+    toast(`Copied ${label}`)
+  } catch {
+    toast(`Could not copy ${label}`, 'err')
+  }
+}
+
+function mergeEvent(event: StoredEvent) {
+  if (state.events.some((e) => e.id === event.id)) return
+  state.events = [event, ...state.events].slice(0, 500)
+}
+
+function upsertEvent(event: StoredEvent) {
+  const idx = state.events.findIndex((e) => e.id === event.id)
+  if (idx >= 0) {
+    const next = state.events.slice()
+    next[idx] = event
+    state.events = next
+    return
+  }
+  state.events = [event, ...state.events].slice(0, 500)
+}
+
+function voiceBubbleMeta(m: StoredEvent) {
+  if (m.messageType !== 'audio') return ''
+  const incoming = m.direction === 'incoming' || m.type === 'incoming_message'
+  if (incoming) {
+    const status =
+      m.transcriptionStatus ||
+      (m.payload as { transcription?: { status?: string } } | null)?.transcription?.status
+    const statusLabel =
+      status === 'processing'
+        ? 'Processing'
+        : status === 'completed'
+          ? 'Completed'
+          : status === 'failed'
+            ? 'Failed'
+            : 'Voice'
+    return `<span class="voice-pill">Voice · ${escapeHtml(statusLabel)}</span>`
+  }
+  const ttsStatus = (m.payload as { tts?: { status?: string; voice?: string } } | null)?.tts?.status
+  const voice = (m.payload as { tts?: { voice?: string } } | null)?.tts?.voice
+  const label =
+    ttsStatus === 'completed'
+      ? `AI voice${voice ? ` · ${voice}` : ''}`
+      : 'AI voice'
+  return `<span class="voice-pill out">${escapeHtml(label)}</span>`
+}
+
+function renderShell() {
+  const meta = SECTION_META[state.section]
+  app.innerHTML = `
+    <div class="scrim" data-action="close-nav"></div>
+    <div class="shell">
+      <aside class="sidebar" id="sidebar">
+        <div class="brand">
+          <strong>WhatsApp Cloud Lab</strong>
+          <span>Local Meta API playground</span>
+        </div>
+        <nav class="nav">
+          ${navButton('overview', 'Overview')}
+          ${navButton('integrations', 'Integrations')}
+          ${navButton('autoReply', 'Auto-reply')}
+          ${navButton('aiActivity', 'AI activity')}
+          ${navButton('config', 'API configuration')}
+          ${navButton('send', 'Send message')}
+          ${navButton('messages', 'Chat')}
+          ${navButton('events', 'Webhook events')}
+          ${navButton('webhook', 'Webhook setup')}
+        </nav>
+        <div class="sidebar-foot">
+          Tokens stay on the server.<br />
+          Events are in-memory only.
+        </div>
+      </aside>
+      <div class="main">
+        <header class="topbar">
+          <div class="row">
+            <button class="mobile-nav-toggle" type="button" data-action="open-nav">Menu</button>
+            <div>
+              <h1>${escapeHtml(meta.title)}</h1>
+              <p>${escapeHtml(meta.subtitle)}</p>
+            </div>
+          </div>
+          <button class="btn" type="button" data-action="refresh" ${state.loading ? 'disabled' : ''}>
+            ${state.loading ? 'Refreshing…' : 'Refresh'}
+          </button>
+        </header>
+        <div class="content" id="content"></div>
+      </div>
+    </div>
+    <div class="toast-host"></div>
+  `
+
+  renderSection()
+  bindShell()
+}
+
+function navButton(id: Section, label: string) {
+  return `<button class="nav-btn${state.section === id ? ' active' : ''}" type="button" data-nav="${id}">${label}</button>`
+}
+
+function bindShell() {
+  app.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.section = btn.dataset.nav as Section
+      closeNav()
+      renderShell()
+    })
+  })
+
+  app.querySelector('[data-action="refresh"]')?.addEventListener('click', () => {
+    void refreshAll(true)
+  })
+  app.querySelector('[data-action="open-nav"]')?.addEventListener('click', openNav)
+  app.querySelector('[data-action="close-nav"]')?.addEventListener('click', closeNav)
+}
+
+function openNav() {
+  document.getElementById('sidebar')?.classList.add('open')
+  document.querySelector('.scrim')?.classList.add('show')
+}
+
+function closeNav() {
+  document.getElementById('sidebar')?.classList.remove('open')
+  document.querySelector('.scrim')?.classList.remove('show')
+}
+
+function renderSection() {
+  const content = document.getElementById('content')
+  if (!content) return
+
+  switch (state.section) {
+    case 'overview':
+      content.innerHTML = renderOverview()
+      bindOverview()
+      break
+    case 'integrations':
+      content.innerHTML = renderIntegrations()
+      bindIntegrations()
+      break
+    case 'autoReply':
+      content.innerHTML = renderAutoReply()
+      bindAutoReply()
+      break
+    case 'aiActivity':
+      // Paint from in-memory state immediately (needed for live Ollama token SSE).
+      // Only show a loading flash when we have nothing yet.
+      if (state.aiActivities.length) {
+        paintAiActivity()
+        void refreshAiActivity().then(() => {
+          if (state.section === 'aiActivity') paintAiActivity()
+        })
+      } else {
+        content.innerHTML = `
+          <div class="card">
+            <h2>AI activity</h2>
+            <p class="empty">Loading activity…</p>
+          </div>
+        `
+        void refreshAiActivity().finally(() => {
+          if (state.section === 'aiActivity') paintAiActivity()
+        })
+      }
+      break
+    case 'config':
+      content.innerHTML = renderConfig()
+      bindConfig()
+      break
+    case 'send':
+      content.innerHTML = renderSend()
+      bindSend()
+      break
+    case 'messages':
+      content.innerHTML = renderMessages()
+      bindChat()
+      break
+    case 'events':
+      content.innerHTML = renderEvents()
+      break
+    case 'webhook':
+      content.innerHTML = renderWebhook()
+      bindWebhook()
+      break
+  }
+}
+
+function bindOverview() {
+  document.getElementById('goto-integrations')?.addEventListener('click', () => {
+    state.section = 'integrations'
+    state.showConnectForm = !(state.config?.connected)
+    renderShell()
+  })
+}
+
+function renderOverview() {
+  const cfg = state.config
+  const health = state.health
+  const apiOk = health ? health.apiReachable : null
+  const webhookOk = Boolean(cfg?.webhookVerifiedAt || health?.webhookVerifiedAt)
+  const connected = Boolean(cfg?.connected)
+
+  return `
+    <div class="card integration-banner">
+      <div>
+        <div class="stat-label">WhatsApp integration</div>
+        <div class="row" style="margin-top:0.35rem">
+          ${statusBadge(connected, 'Connected', 'Not connected')}
+          <span class="mono sm">${escapeHtml(cfg?.displayPhoneNumber || cfg?.phoneNumberId || 'No phone linked')}</span>
+        </div>
+      </div>
+      <button class="btn primary" type="button" id="goto-integrations">
+        ${connected ? 'Manage connection' : 'Connect WhatsApp'}
+      </button>
+    </div>
+
+    <div class="grid grid-4">
+      <div class="card">
+        <div class="stat-label">WhatsApp API</div>
+        <div>${statusBadge(apiOk, 'Reachable', 'Unreachable', cfg?.configured ? 'Not checked' : 'Not configured')}</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Webhook</div>
+        <div>${statusBadge(webhookOk ? true : cfg ? false : null, 'Verified', 'Not verified yet')}</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Messages sent</div>
+        <div class="stat-value">${cfg?.messagesSent ?? health?.messagesSent ?? 0}</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Messages received</div>
+        <div class="stat-value">${cfg?.messagesReceived ?? health?.messagesReceived ?? 0}</div>
+      </div>
+    </div>
+
+    <div class="grid grid-2">
+      <div class="card">
+        <h2>Account</h2>
+        <div class="form-grid">
+          <div>
+            <div class="stat-label">Phone Number ID</div>
+            <div class="stat-value sm mono">${escapeHtml(cfg?.phoneNumberId || '—')}</div>
+          </div>
+          <div>
+            <div class="stat-label">WABA ID</div>
+            <div class="stat-value sm mono">${escapeHtml(cfg?.businessAccountId || '—')}</div>
+          </div>
+          <div>
+            <div class="stat-label">API version</div>
+            <div class="stat-value sm mono">${escapeHtml(cfg?.apiVersion || '—')}</div>
+          </div>
+          <div>
+            <div class="stat-label">Access token</div>
+            <div class="stat-value sm mono">${escapeHtml(cfg?.accessTokenMasked || 'Not set')}</div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Recent activity</h2>
+        <div class="list">
+          ${
+            recentActivity(state.events).length === 0
+              ? `<p class="empty">No events yet. Send a message or wait for a webhook.</p>`
+              : recentActivity(state.events)
+                  .map(
+                    (e) => `
+                <div class="event">
+                  <div class="event-head">
+                    <span class="${eventPill(e.type)}">${escapeHtml(e.type)}</span>
+                    <span>${escapeHtml(formatTime(e.timestamp))}</span>
+                    <span class="mono">${escapeHtml(e.messageId || e.sender || e.recipient || '')}</span>
+                  </div>
+                </div>`,
+                  )
+                  .join('')
+          }
+        </div>
+      </div>
+    </div>
+  `
+}
+
+function renderIntegrations() {
+  const cfg = state.config
+  const connected = Boolean(cfg?.connected)
+  const showForm = state.showConnectForm || !connected
+  const ig = (cfg?.instagram || null) as InstagramSafeConfig | null
+  const igConnected = Boolean(ig?.connected)
+  const showIgForm = state.showIgConnectForm || !igConnected
+
+  return `
+    <div class="grid grid-2">
+      <div class="card integration-card">
+        <div class="integration-head">
+          <div class="integration-icon" aria-hidden="true">WA</div>
+          <div>
+            <h2>WhatsApp Cloud API</h2>
+            <p class="empty" style="margin:0.15rem 0 0">Meta Graph API for send, receive, and status webhooks.</p>
+          </div>
+          ${statusBadge(connected, 'Connected', 'Not connected')}
+        </div>
+
+        ${
+          connected
+            ? `
+          <div class="form-grid" style="margin-top:0.85rem">
+            <div>
+              <div class="stat-label">Business name</div>
+              <div class="stat-value sm">${escapeHtml(cfg?.verifiedName || '—')}</div>
+            </div>
+            <div>
+              <div class="stat-label">Display phone</div>
+              <div class="stat-value sm mono">${escapeHtml(cfg?.displayPhoneNumber || '—')}</div>
+            </div>
+            <div>
+              <div class="stat-label">Phone Number ID</div>
+              <div class="stat-value sm mono">${escapeHtml(cfg?.phoneNumberId || '—')}</div>
+            </div>
+            <div>
+              <div class="stat-label">Connected at</div>
+              <div class="stat-value sm">${escapeHtml(formatTime(cfg?.connectedAt))}</div>
+            </div>
+            <div>
+              <div class="stat-label">Access token</div>
+              <div class="stat-value sm mono">${escapeHtml(cfg?.accessTokenMasked || '—')}</div>
+            </div>
+          </div>
+          <div class="row" style="margin-top:1rem">
+            <button class="btn primary" type="button" id="integration-test">Test connection</button>
+            <button class="btn" type="button" id="integration-reconnect">Reconnect</button>
+            <button class="btn danger" type="button" id="integration-disconnect">Disconnect</button>
+          </div>
+          `
+            : `
+          <p class="empty" style="margin-top:0.85rem">
+            Paste a temporary or system user token from Meta Developer Console to connect this lab.
+          </p>
+          <div class="row" style="margin-top:0.85rem">
+            <button class="btn primary" type="button" id="integration-start-connect">Connect WhatsApp</button>
+          </div>
+          `
+        }
+        <div id="integration-feedback" class="feedback hidden" style="margin-top:0.85rem"></div>
+      </div>
+
+      <div class="card integration-card">
+        <div class="integration-head">
+          <div class="integration-icon" aria-hidden="true">IG</div>
+          <div>
+            <h2>Instagram Messaging API</h2>
+            <p class="empty" style="margin:0.15rem 0 0">Connect an IG Professional account via Meta Graph for DMs.</p>
+          </div>
+          ${statusBadge(igConnected, 'Connected', 'Not connected')}
+        </div>
+        ${
+          igConnected
+            ? `
+          <div class="form-grid" style="margin-top:0.85rem">
+            <div>
+              <div class="stat-label">Username</div>
+              <div class="stat-value sm">@${escapeHtml(ig?.username || '—')}</div>
+            </div>
+            <div>
+              <div class="stat-label">Name</div>
+              <div class="stat-value sm">${escapeHtml(ig?.name || '—')}</div>
+            </div>
+            <div>
+              <div class="stat-label">IG User ID</div>
+              <div class="stat-value sm mono">${escapeHtml(ig?.igUserId || '—')}</div>
+            </div>
+            <div>
+              <div class="stat-label">Access token</div>
+              <div class="stat-value sm mono">${escapeHtml(ig?.accessTokenMasked || '—')}</div>
+            </div>
+            <div>
+              <div class="stat-label">Webhook POSTs</div>
+              <div class="stat-value sm">${ig?.webhookPostsReceived ?? 0}</div>
+            </div>
+            <div>
+              <div class="stat-label">Callback URL</div>
+              <div class="stat-value sm mono">${escapeHtml(ig?.callbackUrl || cfg?.instagramCallbackUrl || '—')}</div>
+            </div>
+          </div>
+          <div class="row" style="margin-top:1rem">
+            <button class="btn primary" type="button" id="ig-integration-test">Test connection</button>
+            <button class="btn" type="button" id="ig-integration-reconnect">Reconnect</button>
+            <button class="btn danger" type="button" id="ig-integration-disconnect">Disconnect</button>
+          </div>
+          `
+            : `
+          <p class="empty" style="margin-top:0.85rem">
+            Use a Page access token with Instagram Messaging permissions and your Instagram User ID.
+          </p>
+          <div class="row" style="margin-top:0.85rem">
+            <button class="btn primary" type="button" id="ig-integration-start-connect">Connect Instagram</button>
+          </div>
+          `
+        }
+        <div id="ig-integration-feedback" class="feedback hidden" style="margin-top:0.85rem"></div>
+      </div>
+    </div>
+
+    <div class="grid grid-2" style="margin-top:1rem">
+      <div class="card">
+        <h2>Incoming messages (required)</h2>
+        <div class="form-grid">
+          <div>
+            <div class="stat-label">WABA subscribed to app</div>
+            <div>${statusBadge(
+              cfg?.wabaSubscribed === null ? null : Boolean(cfg?.wabaSubscribed),
+              'Subscribed',
+              'Not subscribed',
+              'Unknown',
+            )}</div>
+            ${
+              cfg?.wabaSubscribeError
+                ? `<p class="empty" style="color:var(--danger)">${escapeHtml(cfg.wabaSubscribeError)}</p>`
+                : `<p class="empty">${escapeHtml(cfg?.wabaSubscribedAt ? `Last checked ${formatTime(cfg.wabaSubscribedAt)}` : 'Send will work without this. Receive will not.')}</p>`
+            }
+          </div>
+          <div>
+            <div class="stat-label">Webhook POSTs received</div>
+            <div class="stat-value sm">${cfg?.webhookPostsReceived ?? 0}</div>
+          </div>
+          <div>
+            <div class="stat-label">WABA ID</div>
+            <div class="stat-value sm mono">${escapeHtml(cfg?.businessAccountId || '—')}</div>
+          </div>
+        </div>
+        <div class="row" style="margin-top:1rem">
+          <button class="btn primary" type="button" id="integration-subscribe" ${connected ? '' : 'disabled'}>Enable incoming webhooks</button>
+          <button class="btn" type="button" id="integration-check-subscribe" ${connected ? '' : 'disabled'}>Check subscription</button>
+        </div>
+        <ol class="steps" style="margin-top:1rem">
+          <li>Click <strong>Enable incoming webhooks</strong> (calls Meta <span class="mono">/{WABA_ID}/subscribed_apps</span>).</li>
+          <li>In Meta App → WhatsApp → Configuration → Webhook fields, turn on <span class="mono">messages</span>.</li>
+          <li>From your phone, message <strong>${escapeHtml(cfg?.displayPhoneNumber || 'your business number')}</strong>.</li>
+          <li>Watch Incoming messages / Webhook events update.</li>
+        </ol>
+      </div>
+
+      <div class="card">
+        <h2>Instagram webhook</h2>
+        <div class="form-grid">
+          <div>
+            <div class="stat-label">Verification</div>
+            <div>${statusBadge(ig?.webhookVerifiedAt ? true : false, 'Verified', 'Not verified yet')}</div>
+          </div>
+          <div>
+            <div class="stat-label">Callback URL</div>
+            <div class="stat-value sm mono">${escapeHtml(ig?.callbackUrl || cfg?.instagramCallbackUrl || '—')}</div>
+          </div>
+          <div>
+            <div class="stat-label">Verify token</div>
+            <div class="stat-value sm mono">${escapeHtml(ig?.verifyToken || '—')}</div>
+          </div>
+        </div>
+        <ol class="steps" style="margin-top:1rem">
+          <li>Set Public base URL (Webhook setup) to your tunnel HTTPS origin.</li>
+          <li>In Meta App → Instagram → Webhooks (or App webhooks), callback = <span class="mono">…/webhooks/instagram</span>.</li>
+          <li>Subscribe object <span class="mono">instagram</span> and field <span class="mono">messages</span>.</li>
+          <li>DM the connected Instagram account and watch Webhook events.</li>
+        </ol>
+      </div>
+    </div>
+
+    <div class="card ${showForm ? '' : 'hidden'}" id="connect-form-card">
+      <h2>${connected ? 'Reconnect WhatsApp' : 'Connect WhatsApp'}</h2>
+      <form id="connect-form" class="form-grid">
+        <div class="field">
+          <label for="connect-token">WhatsApp access token</label>
+          <div class="token-row">
+            <input id="connect-token" name="accessToken" type="password" placeholder="Paste token from Meta" autocomplete="off" required />
+            <button class="btn" type="button" data-action="toggle-connect-token">Show</button>
+          </div>
+        </div>
+        <div class="grid grid-2">
+          <div class="field">
+            <label for="connect-phone">Phone Number ID</label>
+            <input id="connect-phone" name="phoneNumberId" value="${escapeHtml(cfg?.phoneNumberId || '')}" required />
+          </div>
+          <div class="field">
+            <label for="connect-waba">WhatsApp Business Account ID (required for receive)</label>
+            <input id="connect-waba" name="businessAccountId" value="${escapeHtml(cfg?.businessAccountId || '')}" required />
+          </div>
+        </div>
+        <div class="grid grid-2">
+          <div class="field">
+            <label for="connect-version">API version</label>
+            <input id="connect-version" name="apiVersion" value="${escapeHtml(cfg?.apiVersion || 'v21.0')}" />
+          </div>
+          <div class="field">
+            <label for="connect-recipient">Test recipient phone</label>
+            <input id="connect-recipient" name="testRecipient" value="${escapeHtml(cfg?.testRecipient || '')}" placeholder="97798XXXXXXXX" />
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn primary" type="submit" id="connect-submit">Connect</button>
+          <button class="btn" type="button" id="connect-cancel">Cancel</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card ${showIgForm ? '' : 'hidden'}" id="ig-connect-form-card" style="margin-top:1rem">
+      <h2>${igConnected ? 'Reconnect Instagram' : 'Connect Instagram'}</h2>
+      <form id="ig-connect-form" class="form-grid">
+        <div class="field">
+          <label for="ig-connect-token">Instagram / Page access token</label>
+          <div class="token-row">
+            <input id="ig-connect-token" name="accessToken" type="password" placeholder="Paste Page access token" autocomplete="off" required />
+            <button class="btn" type="button" data-action="toggle-ig-connect-token">Show</button>
+          </div>
+        </div>
+        <div class="grid grid-2">
+          <div class="field">
+            <label for="ig-connect-user">Instagram User ID (IG User ID)</label>
+            <input id="ig-connect-user" name="igUserId" value="${escapeHtml(ig?.igUserId || '')}" required />
+          </div>
+          <div class="field">
+            <label for="ig-connect-page">Facebook Page ID (optional)</label>
+            <input id="ig-connect-page" name="pageId" value="${escapeHtml(ig?.pageId || '')}" />
+          </div>
+        </div>
+        <div class="grid grid-2">
+          <div class="field">
+            <label for="ig-connect-version">API version</label>
+            <input id="ig-connect-version" name="apiVersion" value="${escapeHtml(ig?.apiVersion || 'v21.0')}" />
+          </div>
+          <div class="field">
+            <label for="ig-connect-recipient">Test recipient IGSID</label>
+            <input id="ig-connect-recipient" name="testRecipientIgsid" value="${escapeHtml(ig?.testRecipientIgsid || '')}" placeholder="Instagram-scoped user id" />
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn primary" type="submit" id="ig-connect-submit">Connect Instagram</button>
+          <button class="btn" type="button" id="ig-connect-cancel">Cancel</button>
+        </div>
+      </form>
+    </div>
+  `
+}
+
+function bindIntegrations() {
+  const feedback = document.getElementById('integration-feedback')
+  const igFeedback = document.getElementById('ig-integration-feedback')
+  const tokenInput = document.getElementById('connect-token') as HTMLInputElement | null
+  const igTokenInput = document.getElementById('ig-connect-token') as HTMLInputElement | null
+
+  document.getElementById('integration-start-connect')?.addEventListener('click', () => {
+    state.showConnectForm = true
+    renderSection()
+  })
+
+  document.getElementById('integration-reconnect')?.addEventListener('click', () => {
+    state.showConnectForm = true
+    renderSection()
+  })
+
+  document.getElementById('connect-cancel')?.addEventListener('click', () => {
+    state.showConnectForm = false
+    renderSection()
+  })
+
+  document.querySelector('[data-action="toggle-connect-token"]')?.addEventListener('click', (e) => {
+    const btn = e.currentTarget as HTMLButtonElement
+    if (!tokenInput) return
+    const show = tokenInput.type === 'password'
+    tokenInput.type = show ? 'text' : 'password'
+    btn.textContent = show ? 'Hide' : 'Show'
+  })
+
+  document.getElementById('connect-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const form = e.currentTarget as HTMLFormElement
+    const fd = new FormData(form)
+    const payload = {
+      accessToken: String(fd.get('accessToken') || '').trim(),
+      phoneNumberId: String(fd.get('phoneNumberId') || '').trim(),
+      businessAccountId: String(fd.get('businessAccountId') || '').trim(),
+      apiVersion: String(fd.get('apiVersion') || '').trim(),
+      testRecipient: String(fd.get('testRecipient') || '').trim(),
+    }
+
+    try {
+      setFeedback(feedback, 'Connecting to Meta…')
+      const result = await api.connect(payload)
+      state.config = result.config
+      state.showConnectForm = false
+      setFeedback(
+        feedback,
+        `Connected (live Meta response)\n${JSON.stringify(result.phone, null, 2)}`,
+        'ok',
+      )
+      toast('WhatsApp connected')
+      renderShell()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Connect failed'
+      setFeedback(feedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+
+  document.getElementById('integration-test')?.addEventListener('click', async () => {
+    try {
+      setFeedback(feedback, 'Testing Meta Graph API…')
+      const result = await api.testConnection()
+      if (result.config) state.config = result.config
+      setFeedback(
+        feedback,
+        `Connection OK (live Meta response)\n${JSON.stringify(result.phone, null, 2)}`,
+        'ok',
+      )
+      toast('Connection OK')
+      renderSection()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Test failed'
+      setFeedback(feedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+
+  document.getElementById('integration-disconnect')?.addEventListener('click', async () => {
+    const ok = window.confirm('Disconnect WhatsApp? This clears the access token from server memory.')
+    if (!ok) return
+    try {
+      const result = await api.disconnect()
+      state.config = result.config
+      state.showConnectForm = true
+      toast('WhatsApp disconnected')
+      renderShell()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Disconnect failed', 'err')
+    }
+  })
+
+  document.getElementById('integration-subscribe')?.addEventListener('click', async () => {
+    try {
+      setFeedback(feedback, 'Subscribing app to WABA…')
+      const result = await api.subscribeWebhooks()
+      state.config = result.config
+      setFeedback(
+        feedback,
+        `${result.note || 'Subscribed.'}\nWABA subscribed: ${result.config.wabaSubscribed ? 'yes' : 'no'}`,
+        'ok',
+      )
+      toast('Incoming webhooks enabled')
+      renderSection()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Subscribe failed'
+      setFeedback(feedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+
+  document.getElementById('integration-check-subscribe')?.addEventListener('click', async () => {
+    try {
+      setFeedback(feedback, 'Checking WABA subscription…')
+      const result = await api.checkWebhookSubscription()
+      state.config = result.config
+      setFeedback(
+        feedback,
+        result.subscribed
+          ? 'WABA is subscribed. If receive still fails, toggle the messages field in Meta Webhook fields.'
+          : 'WABA is NOT subscribed. Click Enable incoming webhooks.',
+        result.subscribed ? 'ok' : 'warn',
+      )
+      renderSection()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Check failed'
+      setFeedback(feedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+
+  document.getElementById('ig-integration-start-connect')?.addEventListener('click', () => {
+    state.showIgConnectForm = true
+    renderSection()
+  })
+  document.getElementById('ig-integration-reconnect')?.addEventListener('click', () => {
+    state.showIgConnectForm = true
+    renderSection()
+  })
+  document.getElementById('ig-connect-cancel')?.addEventListener('click', () => {
+    state.showIgConnectForm = false
+    renderSection()
+  })
+  document.querySelector('[data-action="toggle-ig-connect-token"]')?.addEventListener('click', (e) => {
+    const btn = e.currentTarget as HTMLButtonElement
+    if (!igTokenInput) return
+    const show = igTokenInput.type === 'password'
+    igTokenInput.type = show ? 'text' : 'password'
+    btn.textContent = show ? 'Hide' : 'Show'
+  })
+  document.getElementById('ig-connect-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const form = e.currentTarget as HTMLFormElement
+    const fd = new FormData(form)
+    const payload = {
+      accessToken: String(fd.get('accessToken') || '').trim(),
+      igUserId: String(fd.get('igUserId') || '').trim(),
+      pageId: String(fd.get('pageId') || '').trim(),
+      apiVersion: String(fd.get('apiVersion') || '').trim(),
+      testRecipientIgsid: String(fd.get('testRecipientIgsid') || '').trim(),
+    }
+    try {
+      setFeedback(igFeedback, 'Connecting Instagram to Meta…')
+      const result = await api.connectInstagram(payload)
+      state.config = await api.getConfig()
+      state.showIgConnectForm = false
+      setFeedback(
+        igFeedback,
+        `Instagram connected\n${JSON.stringify(result.account, null, 2)}`,
+        'ok',
+      )
+      toast('Instagram connected')
+      renderShell()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Connect failed'
+      setFeedback(igFeedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+  document.getElementById('ig-integration-test')?.addEventListener('click', async () => {
+    try {
+      setFeedback(igFeedback, 'Testing Instagram Graph API…')
+      const result = await api.testInstagramConnection()
+      state.config = await api.getConfig()
+      setFeedback(
+        igFeedback,
+        `Instagram OK\n${JSON.stringify(result.account, null, 2)}`,
+        'ok',
+      )
+      toast('Instagram connection OK')
+      renderSection()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Test failed'
+      setFeedback(igFeedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+  document.getElementById('ig-integration-disconnect')?.addEventListener('click', async () => {
+    const ok = window.confirm('Disconnect Instagram? This clears the token from server memory.')
+    if (!ok) return
+    try {
+      await api.disconnectInstagram()
+      state.config = await api.getConfig()
+      state.showIgConnectForm = true
+      toast('Instagram disconnected')
+      renderShell()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Disconnect failed', 'err')
+    }
+  })
+}
+
+function choicePill(
+  name: string,
+  value: string,
+  checked: boolean,
+  title: string,
+  hint: string,
+) {
+  return `
+    <label class="choice-pill">
+      <input type="radio" name="${escapeHtml(name)}" value="${escapeHtml(value)}" ${checked ? 'checked' : ''} />
+      <span class="choice-pill-body">
+        <strong>${escapeHtml(title)}</strong>
+        <small>${escapeHtml(hint)}</small>
+      </span>
+    </label>
+  `
+}
+
+function renderAutoReply() {
+  const cfg = state.config
+  const provider = cfg?.aiProvider || 'gemini'
+  const mode = cfg?.responseMode || 'text'
+  const tts = cfg?.ttsProvider || 'auto'
+  const termsBlocked =
+    Boolean(cfg?.ttsNeedsTermsAcceptance) ||
+    Boolean(cfg?.lastTtsError && /terms acceptance/i.test(cfg.lastTtsError))
+
+  return `
+    <div class="ar-page">
+      <section class="ar-hero card">
+        <div class="ar-hero-top">
+          <div>
+            <h2>Auto-reply</h2>
+            <p class="empty">Incoming WhatsApp → AI chat → optional voice note. Keys stay on the server.</p>
+          </div>
+          <div class="ar-hero-actions">
+            <a class="btn" href="#" data-nav-jump="aiActivity">Open AI activity</a>
+          </div>
+        </div>
+        <div class="ar-status-row">
+          <div class="ar-status-chip">
+            <span class="stat-label">Chat AI</span>
+            <strong data-auto-reply-provider>${escapeHtml(provider)}</strong>
+          </div>
+          <div class="ar-status-chip">
+            <span class="stat-label">Auto-reply</span>
+            <div data-auto-reply-enabled>${statusBadge(Boolean(cfg?.autoReplyEnabled), 'Enabled', 'Disabled')}</div>
+          </div>
+          <div class="ar-status-chip">
+            <span class="stat-label">Ready</span>
+            <div data-auto-reply-ready>${statusBadge(Boolean(cfg?.autoReplyReady), 'Yes', 'No')}</div>
+          </div>
+          <div class="ar-status-chip">
+            <span class="stat-label">WhatsApp mode</span>
+            <strong data-response-mode>${escapeHtml(mode)}</strong>
+          </div>
+          <div class="ar-status-chip">
+            <span class="stat-label">TTS</span>
+            <strong>${escapeHtml(tts)}</strong>
+            <span class="empty">${cfg?.voiceReplyReady ? 'ready' : 'not ready'} · Piper ${cfg?.piperReady ? 'yes' : 'no'}</span>
+          </div>
+          <div class="ar-status-chip">
+            <span class="stat-label">Memory</span>
+            <strong>${cfg?.conversationCount ?? 0} chats</strong>
+            <span class="empty">${cfg?.memoryMessagesTotal ?? 0} msgs · max ${cfg?.memoryMaxMessagesPerChat ?? 60}/chat</span>
+          </div>
+        </div>
+        <p class="empty ar-api-line">Live API ${escapeHtml(cfg?.slotaniApiBase || 'https://qa.slotani.com/api/v1')} · CF Access ${cfg?.slotaniCfAccessConfigured ? 'ok' : 'missing'} · tools ${cfg?.slotaniToolsEnabled ? 'on' : 'off'}</p>
+        ${
+          termsBlocked
+            ? `<div class="ar-alert ar-alert-warn">
+                <strong>Groq Orpheus terms needed</strong>
+                <p>Voice via Groq is blocked until an org admin accepts Orpheus terms. Use Local Piper, or accept terms then Test TTS.</p>
+                <p class="empty mono">${escapeHtml((cfg?.lastTtsError || '').slice(0, 220))}</p>
+                <p><a href="${escapeHtml(cfg?.orpheusTermsUrl || 'https://console.groq.com/playground?model=canopylabs%2Forpheus-v1-english')}" target="_blank" rel="noopener">Open Groq Orpheus playground</a></p>
+              </div>`
+            : cfg?.lastTtsError
+              ? `<div class="ar-alert ar-alert-err">
+                  <strong>Last TTS error</strong>
+                  <p class="empty mono">${escapeHtml(cfg.lastTtsError.slice(0, 280))}</p>
+                </div>`
+              : ''
+        }
+      </section>
+
+      <form id="auto-reply-form" class="ar-workspace">
+        <section class="card ar-panel">
+          <div class="ar-panel-head">
+            <h2>1 · Chat brain</h2>
+            <p class="empty">Who writes the reply. Whisper STT stays on Groq even if chat is Ollama.</p>
+          </div>
+
+          <div class="field">
+            <label>AI provider</label>
+            <div class="choice-grid">
+              ${choicePill('aiProvider', 'ollama', provider === 'ollama', 'Ollama', 'Local · Nepali-friendly')}
+              ${choicePill('aiProvider', 'gemini', provider === 'gemini', 'Gemini', 'Cloud · free tier')}
+              ${choicePill('aiProvider', 'groq', provider === 'groq', 'Groq', 'Cloud · free tier')}
+            </div>
+            <p class="empty">Provider switches as soon as you pick a card (no need to Save first).</p>
+          </div>
+
+          <div class="ar-subcard" data-provider-panel="ollama">
+            <h3>Ollama</h3>
+            <div class="grid grid-2">
+              <div class="field">
+                <label for="ollamaModel">Model</label>
+                <input id="ollamaModel" name="ollamaModel" value="${escapeHtml(cfg?.ollamaModel || 'qwen3:4b')}" />
+              </div>
+              <div class="field">
+                <label for="ollamaBaseUrl">Base URL</label>
+                <input id="ollamaBaseUrl" name="ollamaBaseUrl" value="${escapeHtml(cfg?.ollamaBaseUrl || 'http://127.0.0.1:11434')}" />
+              </div>
+            </div>
+          </div>
+
+          <details class="ar-details" ${provider === 'gemini' || provider === 'groq' ? 'open' : ''}>
+            <summary>Cloud keys and models</summary>
+            <div class="grid grid-2 ar-details-body">
+              <div class="field">
+                <label for="geminiModel">Gemini model</label>
+                <input id="geminiModel" name="geminiModel" value="${escapeHtml(cfg?.geminiModel || 'gemini-3.8-flash')}" />
+              </div>
+              <div class="field">
+                <label for="geminiApiKey">Gemini API key (blank = keep)</label>
+                <input id="geminiApiKey" name="geminiApiKey" type="password" placeholder="${escapeHtml(cfg?.hasGeminiApiKey ? '•••• keep current' : 'AIza…')}" autocomplete="off" />
+                <p class="empty mono">${escapeHtml(cfg?.geminiApiKeyMasked || 'Gemini key not set')}</p>
+              </div>
+              <div class="field">
+                <label for="groqModel">Groq chat model</label>
+                <input id="groqModel" name="groqModel" value="${escapeHtml(cfg?.groqModel || 'openai/gpt-oss-20b')}" />
+              </div>
+              <div class="field">
+                <label for="groqApiKey">Groq API key (blank = keep)</label>
+                <input id="groqApiKey" name="groqApiKey" type="password" placeholder="${escapeHtml(cfg?.hasGroqApiKey ? '•••• keep current' : 'gsk_…')}" autocomplete="off" />
+                <p class="empty mono">${escapeHtml(cfg?.groqApiKeyMasked || 'Groq key not set')}</p>
+              </div>
+            </div>
+          </details>
+
+          <div class="field">
+            <label for="knowledgeDocument">Knowledge / FAQ</label>
+            <textarea id="knowledgeDocument" name="knowledgeDocument" rows="10" placeholder="Slotani product facts and FAQs…">${escapeHtml(cfg?.knowledgeDocument || '')}</textarea>
+            <p class="empty">${cfg?.knowledgeDocumentChars || 0} chars · server/data/knowledge-document.txt</p>
+          </div>
+        </section>
+
+        <section class="card ar-panel">
+          <div class="ar-panel-head">
+            <h2>2 · WhatsApp delivery</h2>
+            <p class="empty">Text, voice note, or both. Voice uses your TTS engine choice.</p>
+          </div>
+
+          <div class="field">
+            <label>Reply mode</label>
+            <div class="choice-grid">
+              ${choicePill('responseMode', 'text', mode === 'text', 'Text', 'WhatsApp text only')}
+              ${choicePill('responseMode', 'voice', mode === 'voice', 'Voice', 'Voice note only')}
+              ${choicePill('responseMode', 'both', mode === 'both', 'Both', 'Text + voice note')}
+            </div>
+          </div>
+
+          <div class="field">
+            <label>TTS engine</label>
+            <div class="choice-grid">
+              ${choicePill('ttsProvider', 'local', tts === 'local', 'Local Piper', 'On this machine')}
+              ${choicePill('ttsProvider', 'groq', tts === 'groq', 'Groq Orpheus', 'Cloud voice')}
+              ${choicePill('ttsProvider', 'auto', tts === 'auto', 'Auto', 'Piper → Groq → gTTS')}
+            </div>
+            <p class="empty">gTTS is last-resort fallback (helps Devanagari). Voice-only never sends the answer as text.</p>
+          </div>
+
+          <div class="grid grid-2">
+            <div class="field">
+              <label for="ttsVoice">Groq TTS voice</label>
+              <select id="ttsVoice" name="ttsVoice">
+                ${(cfg?.ttsVoices || ['autumn', 'diana', 'hannah', 'austin', 'daniel', 'troy'])
+                  .map(
+                    (v) =>
+                      `<option value="${escapeHtml(v)}" ${(cfg?.ttsVoice || 'hannah') === v ? 'selected' : ''}>${escapeHtml(v)}</option>`,
+                  )
+                  .join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label for="ttsModel">Groq TTS model</label>
+              <input id="ttsModel" name="ttsModel" value="${escapeHtml(cfg?.ttsModel || 'canopylabs/orpheus-v1-english')}" />
+            </div>
+          </div>
+
+          <label class="ar-enable">
+            <input id="autoReplyEnabled" name="autoReplyEnabled" type="checkbox" ${cfg?.autoReplyEnabled ? 'checked' : ''} />
+            <span>
+              <strong>Enable auto-reply</strong>
+              <small>Reply to live incoming WhatsApp messages</small>
+            </span>
+          </label>
+
+          <div class="ar-save-row">
+            <button class="btn primary" type="submit">Save settings</button>
+            <div id="auto-reply-feedback" class="feedback hidden"></div>
+          </div>
+
+          <details class="ar-details">
+            <summary>How booking chat works (anti-hallucination)</summary>
+            <ol class="steps">
+              <li>The AI itself must call Slotani tools (search → outlet → service → slot → name/email → OTP → verify).</li>
+              <li>Prefer Ollama <span class="mono">qwen3:4b</span> so the AI can call Slotani booking tools. If a model lacks tools, booking falls back to Groq/Gemini.</li>
+              <li>Only after verify OTP may it say confirmed. Fake confirmations without API success are blocked.</li>
+              <li>Example: "book Saru Beauty Hub haircut at 6pm" → AI searches, checks slot, then asks name/email → OTP.</li>
+            </ol>
+          </details>
+        </section>
+      </form>
+
+      <section class="ar-tests">
+        <div class="card ar-panel">
+          <div class="ar-panel-head">
+            <h2>Test reply</h2>
+            <p class="empty">No WhatsApp send. Opens AI activity so you can watch streaming.</p>
+          </div>
+          <form id="auto-reply-test-form" class="form-grid">
+            <div class="field">
+              <label for="autoReplyPhone">Test phone (own memory)</label>
+              <input id="autoReplyPhone" name="phone" value="9779800000001" placeholder="97798XXXXXXXX" />
+            </div>
+            <div class="field">
+              <label for="autoReplyQuestion">Customer message</label>
+              <input id="autoReplyQuestion" name="question" placeholder="Find outlets in Kathmandu" value="Find outlets in Kathmandu" />
+            </div>
+            <div class="row">
+              <button class="btn primary" type="submit">Run test reply</button>
+            </div>
+            <div id="auto-reply-test-feedback" class="feedback hidden"></div>
+          </form>
+        </div>
+
+        <div class="card ar-panel">
+          <div class="ar-panel-head">
+            <h2>Test TTS</h2>
+            <p class="empty">Uses the selected TTS engine. Nothing sent to WhatsApp.</p>
+          </div>
+          <form id="auto-reply-tts-test-form" class="form-grid">
+            <div class="field">
+              <label for="ttsTestText">Spoken line</label>
+              <input id="ttsTestText" name="text" value="Hello from Slotani. This is a voice reply test." />
+            </div>
+            <div class="row">
+              <button class="btn" type="submit">Generate audio</button>
+            </div>
+            <div id="auto-reply-tts-test-feedback" class="feedback hidden"></div>
+            <div id="auto-reply-tts-player" class="hidden"></div>
+          </form>
+        </div>
+      </section>
+    </div>
+  `
+}
+
+function syncAutoReplyProviderUi(provider: 'groq' | 'gemini' | 'ollama') {
+  const radios = document.querySelectorAll<HTMLInputElement>('input[name="aiProvider"]')
+  for (const radio of radios) {
+    radio.checked = radio.value === provider
+  }
+  const statusEl = document.querySelector('[data-auto-reply-provider]')
+  if (statusEl) statusEl.textContent = provider
+}
+
+function bindAutoReply() {
+  const feedback = document.getElementById('auto-reply-feedback')
+  const testFeedback = document.getElementById('auto-reply-test-feedback')
+  const ttsFeedback = document.getElementById('auto-reply-tts-test-feedback')
+  const ttsPlayer = document.getElementById('auto-reply-tts-player')
+
+  document.querySelectorAll<HTMLAnchorElement>('[data-nav-jump]').forEach((link) => {
+    link.addEventListener('click', (e) => {
+      e.preventDefault()
+      const next = link.dataset.navJump as Section | undefined
+      if (!next) return
+      state.section = next
+      renderShell()
+    })
+  })
+
+  // Apply provider as soon as the radio changes (do not wait for Save).
+  // Live SSE used to re-render this page and snap the radio back to the old provider.
+  document.querySelectorAll<HTMLInputElement>('input[name="aiProvider"]').forEach((radio) => {
+    radio.addEventListener('change', async () => {
+      if (!radio.checked) return
+      const aiProvider =
+        radio.value === 'ollama' ? 'ollama' : radio.value === 'groq' ? 'groq' : 'gemini'
+      try {
+        setFeedback(feedback, `Switching to ${aiProvider}…`)
+        const result = await api.saveAutoReply({ aiProvider })
+        state.config = result.config
+        syncAutoReplyProviderUi(result.config.aiProvider)
+        setFeedback(
+          feedback,
+          `Active provider: ${result.config.aiProvider}. Auto-reply ${result.config.autoReplyReady ? 'is ready' : 'needs key + document + enabled'}.`,
+          result.config.autoReplyReady ? 'ok' : 'warn',
+        )
+        toast(`Switched to ${result.config.aiProvider}`)
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Provider switch failed'
+        // Roll radio back to last known server provider
+        const fallback = state.config?.aiProvider || 'gemini'
+        syncAutoReplyProviderUi(fallback)
+        setFeedback(feedback, message, 'err')
+        toast(message, 'err')
+      }
+    })
+  })
+
+  document.getElementById('auto-reply-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const form = e.currentTarget as HTMLFormElement
+    const fd = new FormData(form)
+    const groqApiKey = String(fd.get('groqApiKey') || '').trim()
+    const geminiApiKey = String(fd.get('geminiApiKey') || '').trim()
+    const aiProviderRaw = String(fd.get('aiProvider') || state.config?.aiProvider || 'gemini')
+    const aiProvider =
+      aiProviderRaw === 'ollama' || aiProviderRaw === 'groq' || aiProviderRaw === 'gemini'
+        ? aiProviderRaw
+        : 'gemini'
+    const responseModeRaw = String(fd.get('responseMode') || 'text')
+    const responseMode =
+      responseModeRaw === 'voice' || responseModeRaw === 'both' ? responseModeRaw : 'text'
+    const ttsProviderRaw = String(fd.get('ttsProvider') || state.config?.ttsProvider || 'auto')
+    const ttsProvider =
+      ttsProviderRaw === 'local' || ttsProviderRaw === 'groq' || ttsProviderRaw === 'auto'
+        ? ttsProviderRaw
+        : 'auto'
+    const payload = {
+      knowledgeDocument: String(fd.get('knowledgeDocument') || ''),
+      groqModel: String(fd.get('groqModel') || '').trim(),
+      geminiModel: String(fd.get('geminiModel') || '').trim(),
+      ollamaModel: String(fd.get('ollamaModel') || '').trim(),
+      ollamaBaseUrl: String(fd.get('ollamaBaseUrl') || '').trim(),
+      autoReplyEnabled: Boolean(fd.get('autoReplyEnabled')),
+      aiProvider,
+      responseMode: responseMode as 'text' | 'voice' | 'both',
+      ttsProvider: ttsProvider as 'auto' | 'local' | 'groq',
+      ttsVoice: String(fd.get('ttsVoice') || '').trim(),
+      ttsModel: String(fd.get('ttsModel') || '').trim(),
+      ...(groqApiKey ? { groqApiKey } : {}),
+      ...(geminiApiKey ? { geminiApiKey } : {}),
+    }
+
+    try {
+      setFeedback(feedback, 'Saving…')
+      const result = await api.saveAutoReply(payload)
+      state.config = result.config
+      const groqInput = document.getElementById('groqApiKey') as HTMLInputElement | null
+      const geminiInput = document.getElementById('geminiApiKey') as HTMLInputElement | null
+      if (groqInput) groqInput.value = ''
+      if (geminiInput) geminiInput.value = ''
+      syncAutoReplyProviderUi(result.config.aiProvider)
+      setFeedback(
+        feedback,
+        `Saved (${result.config.aiProvider}). Auto-reply ${result.config.autoReplyReady ? 'is ready' : 'is not ready yet'}.`,
+        result.config.autoReplyReady ? 'ok' : 'warn',
+      )
+      toast('Auto-reply settings saved')
+      // Avoid full re-render here - it wipes this feedback and can race with SSE.
+      const readyBadgeHost = document.querySelector('[data-auto-reply-ready]')
+      if (readyBadgeHost) {
+        readyBadgeHost.innerHTML = statusBadge(Boolean(result.config.autoReplyReady), 'Yes', 'No')
+      }
+      const enabledHost = document.querySelector('[data-auto-reply-enabled]')
+      if (enabledHost) {
+        enabledHost.innerHTML = statusBadge(Boolean(result.config.autoReplyEnabled), 'Enabled', 'Disabled')
+      }
+      const modeHost = document.querySelector('[data-response-mode]')
+      if (modeHost) modeHost.textContent = result.config.responseMode || 'text'
+      const providerHost = document.querySelector('[data-auto-reply-provider]')
+      if (providerHost) providerHost.textContent = result.config.aiProvider || 'gemini'
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Save failed'
+      setFeedback(feedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+
+  document.getElementById('auto-reply-test-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const form = e.currentTarget as HTMLFormElement
+    const fd = new FormData(form)
+    const question = String(fd.get('question') || '').trim()
+    const phone = String(fd.get('phone') || '').trim()
+    const selected =
+      (document.querySelector('input[name="aiProvider"]:checked') as HTMLInputElement | null)?.value ||
+      state.config?.aiProvider ||
+      'gemini'
+    try {
+      // Ensure test uses the radio that is currently selected
+      if (selected === 'groq' || selected === 'gemini' || selected === 'ollama') {
+        if (state.config?.aiProvider !== selected) {
+          const switched = await api.saveAutoReply({
+            aiProvider: selected as 'groq' | 'gemini' | 'ollama',
+          })
+          state.config = switched.config
+          syncAutoReplyProviderUi(switched.config.aiProvider)
+        }
+      }
+      setFeedback(testFeedback, `Asking ${state.config?.aiProvider || selected}… Watch AI activity for live tokens.`)
+      // Jump to AI activity before the request finishes so Ollama SSE stream is visible.
+      state.section = 'aiActivity'
+      renderShell()
+      const result = await api.testAutoReply(question, phone)
+      if (result.activityId) {
+        state.selectedAiActivityId = result.activityId
+      }
+      await refreshAiActivity()
+      if (state.section === 'aiActivity') paintAiActivity()
+      toast(
+        result.ok
+          ? `Test reply ready (${result.provider || 'ai'})`
+          : result.error || 'Test failed',
+        result.ok ? undefined : 'err',
+      )
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Test failed'
+      setFeedback(testFeedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+
+  document.getElementById('auto-reply-tts-test-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const form = e.currentTarget as HTMLFormElement
+    const fd = new FormData(form)
+    const text = String(fd.get('text') || '').trim()
+    try {
+      const engine = state.config?.ttsProvider || 'auto'
+      setFeedback(ttsFeedback, `Generating speech (${engine})…`)
+      if (ttsPlayer) {
+        ttsPlayer.classList.add('hidden')
+        ttsPlayer.innerHTML = ''
+      }
+      const result = await api.testTts(text, state.config?.ttsVoice, engine)
+      if (result.config) state.config = result.config
+      setFeedback(
+        ttsFeedback,
+        `TTS ok via ${result.provider || engine} (${result.voice || '-'}, ${result.chunks || 1} chunk(s), ${result.durationMs || 0} ms). Play below - nothing sent to WhatsApp.`,
+        'ok',
+      )
+      if (ttsPlayer && result.audioClipId) {
+        ttsPlayer.classList.remove('hidden')
+        ttsPlayer.innerHTML = `<audio class="chat-audio" controls autoplay src="/api/whatsapp/audio/${encodeURIComponent(result.audioClipId)}"></audio>`
+      }
+      toast('TTS test ok')
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'TTS test failed'
+      try {
+        const cfg = await api.getConfig()
+        state.config = cfg
+      } catch {
+        // ignore
+      }
+      const termsHint =
+        /terms acceptance/i.test(message)
+          ? `\n\nAccept Orpheus terms here:\n${state.config?.orpheusTermsUrl || 'https://console.groq.com/playground?model=canopylabs%2Forpheus-v1-english'}`
+          : ''
+      setFeedback(ttsFeedback, `${message}${termsHint}`, 'err')
+      toast(message, 'err')
+      if (state.section === 'autoReply') renderSection()
+    }
+  })
+}
+
+function prettyJson(value: unknown) {
+  try {
+    return JSON.stringify(value, null, 2)
+  } catch {
+    return String(value)
+  }
+}
+
+async function refreshAiActivity() {
+  try {
+    const res = await api.aiActivity(50)
+    // Do not clobber a newer live SSE row with a slightly stale HTTP snapshot.
+    const live =
+      state.aiActivities.find((a) => a.pending || a.streaming) ||
+      (state.selectedAiActivityId
+        ? state.aiActivities.find((a) => a.id === state.selectedAiActivityId && a.streaming)
+        : null)
+    const merged = res.activities.map((remote) => {
+      const local = state.aiActivities.find((a) => a.id === remote.id)
+      if (!local) return remote
+      if (local.streaming || (local.pending && (local.reply || '').length > (remote.reply || '').length)) {
+        return { ...remote, ...local, steps: local.steps?.length ? local.steps : remote.steps }
+      }
+      return remote
+    })
+    for (const local of state.aiActivities) {
+      if (!merged.some((a) => a.id === local.id) && (local.pending || local.streaming)) {
+        merged.unshift(local)
+      }
+    }
+    state.aiActivities = merged.slice(0, 80)
+    state.aiTools = res.tools
+    if (live && (live.pending || live.streaming)) {
+      state.selectedAiActivityId = live.id
+    }
+    if (
+      state.selectedAiActivityId &&
+      !state.aiActivities.some((a) => a.id === state.selectedAiActivityId)
+    ) {
+      state.selectedAiActivityId = state.aiActivities[0]?.id || ''
+    }
+    if (!state.selectedAiActivityId && state.aiActivities[0]) {
+      state.selectedAiActivityId = state.aiActivities[0].id
+    }
+  } catch {
+    // keep existing list
+  }
+}
+
+/** Sync paint AI activity from `state` (no loading flash, no network). */
+function paintAiActivity() {
+  const content = document.getElementById('content')
+  if (!content || state.section !== 'aiActivity') return
+  const detail = content.querySelector('.ai-activity-detail')
+  const prevScroll = detail instanceof HTMLElement ? detail.scrollTop : 0
+  content.innerHTML = renderAiActivity()
+  bindAiActivity()
+  const nextDetail = content.querySelector('.ai-activity-detail')
+  if (nextDetail instanceof HTMLElement) nextDetail.scrollTop = prevScroll
+  const pre = content.querySelector('.ai-pre-streaming')
+  if (pre) pre.scrollTop = pre.scrollHeight
+}
+
+function stepStatusBadge(status: string) {
+  if (status === 'failed') return statusBadge(false, 'done', 'failed')
+  if (status === 'done') return statusBadge(true, 'done', 'failed')
+  if (status === 'running') return statusBadge(null, 'done', 'failed', 'in progress')
+  if (status === 'skipped') return statusBadge(null, 'done', 'failed', 'skipped')
+  return statusBadge(null, 'done', 'failed', 'waiting')
+}
+
+function renderProgressBar(percent: number, pending: boolean) {
+  const pct = Math.max(0, Math.min(100, Math.round(percent || 0)))
+  return `
+    <div class="ai-progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+      <div class="ai-progress-track">
+        <div class="ai-progress-fill${pending ? ' live' : ''}" style="width:${pct}%"></div>
+      </div>
+      <span class="ai-progress-label mono sm">${pct}%${pending ? ' · live' : ''}</span>
+    </div>
+  `
+}
+
+function renderPipelineSteps(steps: NonNullable<AiActivityEntry['steps']>) {
+  if (!steps.length) return `<p class="empty">No step timeline for this older run.</p>`
+  return `
+    <ol class="ai-steps">
+      ${steps
+        .map((step, index) => {
+          const icon =
+            step.status === 'done'
+              ? '✓'
+              : step.status === 'failed'
+                ? '✕'
+                : step.status === 'running'
+                  ? '●'
+                  : step.status === 'skipped'
+                    ? '–'
+                    : String(index + 1)
+          return `
+            <li class="ai-step ai-step-${escapeHtml(step.status)}">
+              <div class="ai-step-marker" aria-hidden="true">${icon}</div>
+              <div class="ai-step-body">
+                <div class="ai-step-top">
+                  <strong>${escapeHtml(step.label)}</strong>
+                  ${stepStatusBadge(step.status)}
+                </div>
+                ${step.detail ? `<div class="ai-step-detail">${escapeHtml(step.detail)}</div>` : ''}
+                ${step.at ? `<div class="empty mono sm">${escapeHtml(step.at.replace('T', ' ').slice(0, 19))}</div>` : ''}
+              </div>
+            </li>
+          `
+        })
+        .join('')}
+    </ol>
+  `
+}
+
+function renderAiActivity() {
+  const selected =
+    state.aiActivities.find((a) => a.id === state.selectedAiActivityId) || state.aiActivities[0] || null
+  if (selected && state.selectedAiActivityId !== selected.id) {
+    state.selectedAiActivityId = selected.id
+  }
+
+  const listHtml = state.aiActivities.length
+    ? state.aiActivities
+        .map((a) => {
+          const active = selected?.id === a.id ? ' active' : ''
+          const tools = a.toolCalls?.length || 0
+          const pct = typeof a.progressPercent === 'number' ? a.progressPercent : a.pending ? 5 : a.ok ? 100 : 0
+          const stepHint = a.pending && a.currentStepLabel ? a.currentStepLabel : null
+          return `
+            <button class="ai-activity-item${active}" type="button" data-ai-activity="${escapeHtml(a.id)}">
+              <div class="ai-activity-item-top">
+                <span class="mono sm">${escapeHtml(a.timestamp.replace('T', ' ').slice(0, 19))}</span>
+                ${a.pending ? statusBadge(null, 'ok', 'fail', 'pending') : statusBadge(a.ok, 'ok', 'fail')}
+              </div>
+              <div class="ai-activity-q">${escapeHtml((a.question || '(no question)').slice(0, 120))}</div>
+              <div class="ai-activity-mini-progress">
+                <div class="ai-progress-track thin">
+                  <div class="ai-progress-fill${a.pending ? ' live' : ''}" style="width:${pct}%"></div>
+                </div>
+                <span class="mono sm">${pct}%</span>
+              </div>
+              <div class="empty">${stepHint ? `${escapeHtml(stepHint)} · ` : ''}${escapeHtml(a.provider || '?')}${a.fallbackFrom ? ` (from ${escapeHtml(String(a.fallbackFrom))})` : ''} · ${escapeHtml(a.source)} · ${tools} tool${tools === 1 ? '' : 's'}${a.durationMs != null ? ` · ${a.durationMs}ms` : ''}${a.rateLimited ? ' · rate-limited' : ''}</div>
+            </button>
+          `
+        })
+        .join('')
+    : `<p class="empty">No AI runs yet. Use Auto-reply → Test reply, or send a WhatsApp message with auto-reply on.</p>`
+
+  const pct =
+    typeof selected?.progressPercent === 'number'
+      ? selected.progressPercent
+      : selected?.pending
+        ? 5
+        : selected?.ok
+          ? 100
+          : 0
+
+  const detailHtml = selected
+    ? `
+      <div class="ai-detail-block">
+        <h3>Progress</h3>
+        ${renderProgressBar(pct, Boolean(selected.pending))}
+        ${
+          selected.pending && selected.currentStepLabel
+            ? `<p class="ai-now-step">Now: <strong>${escapeHtml(selected.currentStepLabel)}</strong></p>`
+            : ''
+        }
+        ${renderPipelineSteps(selected.steps || [])}
+      </div>
+      <div class="ai-detail-block">
+        <h3>Question</h3>
+        <pre class="ai-pre">${escapeHtml(selected.question || '')}</pre>
+      </div>
+      <div class="ai-detail-block">
+        <h3>${selected.streaming ? 'Live reply (streaming)' : 'Final reply'}</h3>
+        <pre class="ai-pre${selected.streaming ? ' ai-pre-streaming' : ''}">${escapeHtml(
+          selected.streaming || (selected.pending && selected.reply)
+            ? `${selected.reply || ''}${selected.streaming ? '▍' : ''}`
+            : selected.pending
+              ? '(waiting for model…)'
+              : selected.ok
+                ? selected.reply || ''
+                : selected.error || 'Failed',
+        )}</pre>
+      </div>
+      ${
+        selected.delivery
+          ? `<div class="ai-detail-block">
+              <h3>Delivery</h3>
+              <pre class="ai-pre sm">${escapeHtml(prettyJson(selected.delivery))}</pre>
+            </div>`
+          : ''
+      }
+      <div class="ai-detail-block">
+        <h3>API calls (${selected.toolCalls?.length || 0})</h3>
+        ${
+          selected.toolCalls?.length
+            ? selected.toolCalls
+                .map((call, index) => {
+                  const req = call.request
+                  return `
+                    <details class="ai-tool-card" ${index === 0 ? 'open' : ''}>
+                      <summary>
+                        <strong>${escapeHtml(call.name)}</strong>
+                        ${statusBadge(call.ok, 'ok', 'fail')}
+                        <span class="mono sm">${req ? `${escapeHtml(req.method)} ${escapeHtml(req.path)} · ${req.status} · ${req.durationMs}ms` : 'no HTTP'}</span>
+                      </summary>
+                      <div class="ai-tool-body">
+                        <p class="empty">Args</p>
+                        <pre class="ai-pre sm">${escapeHtml(prettyJson(call.args || {}))}</pre>
+                        <p class="empty">Request URL</p>
+                        <pre class="ai-pre sm">${escapeHtml(req?.url || '(none)')}</pre>
+                        <p class="empty">Response</p>
+                        <pre class="ai-pre sm">${escapeHtml(prettyJson(call.response))}</pre>
+                        ${call.error ? `<p class="feedback err">${escapeHtml(call.error)}</p>` : ''}
+                      </div>
+                    </details>
+                  `
+                })
+                .join('')
+            : `<p class="empty">No Slotani API tools were called for this answer (knowledge-only reply).</p>`
+        }
+      </div>
+    `
+    : `<p class="empty">Select a run on the left.</p>`
+
+  return `
+    <div class="card">
+      <div class="row between">
+        <div>
+          <h2>AI activity</h2>
+          <p class="empty">Live step-by-step: receive → STT (voice) → AI → tools → TTS → WhatsApp send. Progress % updates over SSE.</p>
+        </div>
+        <div class="row">
+          <button class="btn" type="button" data-action="refresh-ai-activity">Refresh</button>
+          <button class="btn danger" type="button" data-action="clear-ai-activity">Clear</button>
+        </div>
+      </div>
+      <p class="empty">Allowlisted tools: ${escapeHtml((state.aiTools || []).join(', ') || 'loading…')}</p>
+    </div>
+    <div class="ai-activity-layout">
+      <div class="card ai-activity-list">${listHtml}</div>
+      <div class="card ai-activity-detail">${detailHtml}</div>
+    </div>
+  `
+}
+
+function bindAiActivity() {
+  document.querySelectorAll<HTMLButtonElement>('[data-ai-activity]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.selectedAiActivityId = btn.dataset.aiActivity || ''
+      paintAiActivity()
+    })
+  })
+  document.querySelector('[data-action="refresh-ai-activity"]')?.addEventListener('click', async () => {
+    await refreshAiActivity()
+    paintAiActivity()
+    toast('AI activity refreshed')
+  })
+  document.querySelector('[data-action="clear-ai-activity"]')?.addEventListener('click', async () => {
+    try {
+      await api.clearAiActivity()
+      state.aiActivities = []
+      state.selectedAiActivityId = ''
+      paintAiActivity()
+      toast('AI activity cleared')
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Clear failed', 'err')
+    }
+  })
+}
+
+function renderConfig() {
+  const cfg = state.config
+  return `
+    <div class="card">
+      <h2>Credentials</h2>
+      <form id="config-form" class="form-grid">
+        <div class="field">
+          <label for="apiVersion">Meta Graph API version</label>
+          <input id="apiVersion" name="apiVersion" value="${escapeHtml(cfg?.apiVersion || 'v21.0')}" placeholder="v21.0" />
+        </div>
+        <div class="field">
+          <label for="accessToken">WhatsApp access token</label>
+          <div class="token-row">
+            <input id="accessToken" name="accessToken" type="password" placeholder="${escapeHtml(cfg?.hasAccessToken ? 'Leave blank to keep current token' : 'Paste temporary or system token')}" autocomplete="off" />
+            <button class="btn" type="button" data-action="toggle-token">Show</button>
+          </div>
+        </div>
+        <div class="grid grid-2">
+          <div class="field">
+            <label for="phoneNumberId">Phone Number ID</label>
+            <input id="phoneNumberId" name="phoneNumberId" value="${escapeHtml(cfg?.phoneNumberId || '')}" />
+          </div>
+          <div class="field">
+            <label for="businessAccountId">WhatsApp Business Account ID</label>
+            <input id="businessAccountId" name="businessAccountId" value="${escapeHtml(cfg?.businessAccountId || '')}" />
+          </div>
+        </div>
+        <div class="grid grid-2">
+          <div class="field">
+            <label for="testRecipient">Test recipient phone</label>
+            <input id="testRecipient" name="testRecipient" value="${escapeHtml(cfg?.testRecipient || '')}" placeholder="97798XXXXXXXX" />
+          </div>
+          <div class="field">
+            <label for="verifyToken">Webhook verify token</label>
+            <input id="verifyToken" name="verifyToken" value="${escapeHtml(cfg?.verifyToken || '')}" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="publicBaseUrl">Public base URL (ngrok)</label>
+          <input id="publicBaseUrl" name="publicBaseUrl" value="${escapeHtml(cfg?.publicBaseUrl || '')}" placeholder="https://xxxx.ngrok-free.app" />
+        </div>
+        <div class="row">
+          <button class="btn primary" type="submit" id="save-config">Save configuration</button>
+          <button class="btn" type="button" id="test-connection">Test connection</button>
+        </div>
+        <div id="config-feedback" class="feedback hidden"></div>
+      </form>
+    </div>
+  `
+}
+
+function bindConfig() {
+  const form = document.getElementById('config-form') as HTMLFormElement | null
+  const tokenInput = document.getElementById('accessToken') as HTMLInputElement | null
+  const feedback = document.getElementById('config-feedback')
+
+  form?.querySelector('[data-action="toggle-token"]')?.addEventListener('click', (e) => {
+    const btn = e.currentTarget as HTMLButtonElement
+    if (!tokenInput) return
+    const show = tokenInput.type === 'password'
+    tokenInput.type = show ? 'text' : 'password'
+    btn.textContent = show ? 'Hide' : 'Show'
+  })
+
+  form?.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const fd = new FormData(form)
+    const accessToken = String(fd.get('accessToken') || '').trim()
+    const payload = {
+      apiVersion: String(fd.get('apiVersion') || '').trim(),
+      phoneNumberId: String(fd.get('phoneNumberId') || '').trim(),
+      businessAccountId: String(fd.get('businessAccountId') || '').trim(),
+      testRecipient: String(fd.get('testRecipient') || '').trim(),
+      verifyToken: String(fd.get('verifyToken') || '').trim(),
+      publicBaseUrl: String(fd.get('publicBaseUrl') || '').trim(),
+      ...(accessToken ? { accessToken } : {}),
+    }
+
+    try {
+      setFeedback(feedback, 'Saving…')
+      const result = await api.saveConfig(payload)
+      state.config = result.config
+      if (tokenInput) tokenInput.value = ''
+      setFeedback(feedback, 'Configuration saved on the server.', 'ok')
+      toast('Configuration saved')
+      renderSection()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Save failed'
+      setFeedback(feedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+
+  document.getElementById('test-connection')?.addEventListener('click', async () => {
+    try {
+      setFeedback(feedback, 'Testing Meta Graph API…')
+      const result = await api.testConnection()
+      setFeedback(
+        feedback,
+        `Connection OK (live Meta response)\n${JSON.stringify(result.phone, null, 2)}`,
+        'ok',
+      )
+      toast('Connection OK')
+      await refreshAll(false)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Connection failed'
+      setFeedback(feedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+}
+
+function renderSend() {
+  const cfg = state.config
+  return `
+    <div class="card">
+      <h2>Compose</h2>
+      <form id="send-form" class="form-grid">
+        <div class="field">
+          <label for="to">Recipient phone number</label>
+          <input id="to" name="to" value="${escapeHtml(cfg?.testRecipient || '')}" placeholder="97798XXXXXXXX" />
+        </div>
+        <div class="field">
+          <label for="text">Message text</label>
+          <textarea id="text" name="text" placeholder="Hello from the local WhatsApp playground"></textarea>
+        </div>
+        <div class="row">
+          <button class="btn primary" type="submit" id="send-text">Send text message</button>
+          <button class="btn" type="button" id="send-template">Send hello_world template</button>
+        </div>
+        <div id="send-feedback" class="feedback hidden"></div>
+      </form>
+    </div>
+  `
+}
+
+function bindSend() {
+  const form = document.getElementById('send-form') as HTMLFormElement | null
+  const feedback = document.getElementById('send-feedback')
+
+  form?.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const fd = new FormData(form)
+    const to = String(fd.get('to') || '')
+    const text = String(fd.get('text') || '')
+    await sendMessage({ to, text, type: 'text' }, feedback)
+  })
+
+  document.getElementById('send-template')?.addEventListener('click', async () => {
+    const to = (document.getElementById('to') as HTMLInputElement | null)?.value || ''
+    await sendMessage({ to, type: 'template' }, feedback)
+  })
+}
+
+async function sendMessage(
+  body: { to?: string; text?: string; type: 'text' | 'template' },
+  feedback: HTMLElement | null,
+) {
+  try {
+    setFeedback(feedback, 'Sending via Meta Cloud API…')
+    const result = await api.send(body)
+    setFeedback(
+      feedback,
+      `Success (live Meta API)\nMessage ID: ${result.messageId || '—'}\n\n${JSON.stringify(result.meta, null, 2)}`,
+      'ok',
+    )
+    toast('Message accepted by Meta')
+    await refreshAll(false)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Send failed'
+    setFeedback(feedback, message, 'err')
+    toast(message, 'err')
+  }
+}
+
+function ensureSelectedChat() {
+  const conversations =
+    state.conversations.length > 0
+      ? state.conversations
+      : buildConversationsFromEvents(state.events)
+  state.conversations = conversations
+
+  if (state.selectedChatPhone && conversations.some((c) => c.phone === state.selectedChatPhone)) {
+    return state.selectedChatPhone
+  }
+
+  const fallback =
+    conversations[0]?.phone ||
+    normalizePhone(state.config?.testRecipient) ||
+    peerPhoneFromEvents(state.events) ||
+    ''
+  state.selectedChatPhone = fallback
+  return fallback
+}
+
+function renderMessages() {
+  const cfg = state.config
+  const selected = ensureSelectedChat()
+  const conversations = state.conversations
+  const messages = conversationEvents(state.events, selected)
+  const businessLabel = cfg?.verifiedName || cfg?.displayPhoneNumber || 'Your WhatsApp number'
+  const selectedMeta = conversations.find((c) => c.phone === selected)
+
+  return `
+    <div class="chat-layout">
+      <aside class="chat-list-panel">
+        <div class="chat-list-head">
+          <strong>Chats</strong>
+          <button class="btn ghost" type="button" id="chat-new">New</button>
+        </div>
+        <div class="chat-list" id="chat-list">
+          ${
+            conversations.length === 0
+              ? `<p class="empty" style="padding:0.75rem">No contacts yet. Start a chat or wait for an inbound message.</p>`
+              : conversations
+                  .map((c) => {
+                    const active = c.phone === selected ? ' active' : ''
+                    return `
+                    <button class="chat-list-item${active}" type="button" data-chat-phone="${escapeHtml(c.phone)}">
+                      <div class="chat-list-avatar">${escapeHtml(c.phone.slice(-2))}</div>
+                      <div class="chat-list-body">
+                        <strong>${escapeHtml(c.phone)}</strong>
+                        <span>${escapeHtml(c.lastText || 'No messages')}</span>
+                      </div>
+                      <small>${escapeHtml(formatChatTime(c.lastAt))}</small>
+                    </button>`
+                  })
+                  .join('')
+          }
+        </div>
+      </aside>
+
+      <div class="chat-shell">
+        <header class="chat-header">
+          <div class="chat-avatar" aria-hidden="true">${escapeHtml((selected || 'WA').slice(-2))}</div>
+          <div class="chat-header-text">
+            <strong>${escapeHtml(selected || 'Select a chat')}</strong>
+            <span>${
+              selected
+                ? `via ${escapeHtml(businessLabel)} · ${selectedMeta?.count || messages.length} msgs · memory ${state.selectedMemoryCount || selectedMeta?.memoryCount || 0}`
+                : 'Pick a contact on the left'
+            }</span>
+          </div>
+          <div class="chat-header-meta">
+            ${statusBadge(Boolean(cfg?.connected), 'API on', 'API off')}
+            ${statusBadge(Boolean(cfg?.autoReplyReady), 'AI on', 'AI off')}
+            ${
+              selected
+                ? `<button class="btn" type="button" id="chat-clear-memory" title="Forget AI memory for this number">Clear memory</button>`
+                : ''
+            }
+          </div>
+        </header>
+
+        <div class="chat-thread" id="chat-thread">
+          ${
+            !selected
+              ? `<div class="chat-empty"><p>Select a chat</p><span>Each phone number has its own thread.</span></div>`
+              : messages.length === 0
+                ? `<div class="chat-empty">
+                    <p>No messages with ${escapeHtml(selected)}</p>
+                    <span>Send below, or wait for this number to message you.</span>
+                  </div>`
+                : messages
+                    .map((m) => {
+                      const incoming = m.direction === 'incoming' || m.type === 'incoming_message'
+                      const status =
+                        m.status && !incoming
+                          ? `<span class="chat-status">${escapeHtml(m.status)}</span>`
+                          : ''
+                      const voiceMeta = voiceBubbleMeta(m)
+                      const clipId =
+                        m.audioClipId ||
+                        (m.payload as { audioClipId?: string } | null)?.audioClipId ||
+                        null
+                      const player =
+                        clipId
+                          ? `<audio class="chat-audio" controls preload="none" src="/api/whatsapp/audio/${encodeURIComponent(clipId)}">
+                               Your browser cannot play this audio.
+                             </audio>`
+                          : m.messageType === 'audio'
+                            ? `<p class="empty chat-audio-missing">Playback unavailable (clip expired or not stored)</p>`
+                            : ''
+                      return `
+                      <div class="chat-row ${incoming ? 'in' : 'out'}">
+                        <div class="bubble ${incoming ? 'in' : 'out'}${m.messageType === 'audio' ? ' voice' : ''}">
+                          ${voiceMeta}
+                          ${player}
+                          <div class="bubble-text">${escapeHtml(m.messageText || '[no text]')}</div>
+                          <div class="bubble-meta">
+                            <span>${escapeHtml(formatChatTime(m.timestamp))}</span>
+                            ${m.messageType && m.messageType !== 'text' && m.messageType !== 'audio' ? `<span>${escapeHtml(m.messageType)}</span>` : ''}
+                            ${status}
+                          </div>
+                        </div>
+                      </div>`
+                    })
+                    .join('')
+          }
+        </div>
+
+        <form class="chat-composer" id="chat-form">
+          <input
+            class="chat-to"
+            id="chat-to"
+            name="to"
+            value="${escapeHtml(selected || cfg?.testRecipient || '')}"
+            placeholder="Recipient phone"
+            aria-label="Recipient phone"
+          />
+          <textarea
+            id="chat-text"
+            name="text"
+            rows="1"
+            placeholder="${selected ? 'Type a message' : 'Select or enter a phone first'}"
+            aria-label="Message text"
+          ></textarea>
+          <button class="btn primary chat-send" type="submit">Send</button>
+        </form>
+        <div id="chat-feedback" class="feedback hidden chat-feedback"></div>
+      </div>
+    </div>
+  `
+}
+
+async function refreshSelectedMemory(phone: string) {
+  const normalized = normalizePhone(phone)
+  if (!normalized) {
+    state.selectedMemoryCount = 0
+    return
+  }
+  try {
+    const memory = await api.getMemory(normalized)
+    state.selectedMemoryCount = memory.count
+  } catch {
+    state.selectedMemoryCount = 0
+  }
+}
+
+function bindChat() {
+  const thread = document.getElementById('chat-thread')
+  if (thread) thread.scrollTop = thread.scrollHeight
+
+  if (state.selectedChatPhone) {
+    void refreshSelectedMemory(state.selectedChatPhone).then(() => {
+      const label = document.querySelector('.chat-header-text span')
+      if (label && state.selectedChatPhone) {
+        const cfg = state.config
+        const businessLabel = cfg?.verifiedName || cfg?.displayPhoneNumber || 'Your WhatsApp number'
+        const selectedMeta = state.conversations.find((c) => c.phone === state.selectedChatPhone)
+        label.textContent = `via ${businessLabel} · ${selectedMeta?.count || 0} msgs · memory ${state.selectedMemoryCount}`
+      }
+    })
+  }
+
+  document.querySelectorAll<HTMLButtonElement>('[data-chat-phone]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.selectedChatPhone = normalizePhone(btn.dataset.chatPhone)
+      renderSection()
+    })
+  })
+
+  document.getElementById('chat-clear-memory')?.addEventListener('click', async () => {
+    const phone = state.selectedChatPhone
+    if (!phone) return
+    const ok = window.confirm(`Clear AI memory for ${phone}? The bot will forget earlier turns for this number.`)
+    if (!ok) return
+    try {
+      await api.clearMemory(phone)
+      state.selectedMemoryCount = 0
+      toast('Chat memory cleared')
+      renderSection()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not clear memory', 'err')
+    }
+  })
+
+  document.getElementById('chat-new')?.addEventListener('click', () => {
+    const phone = window.prompt('New chat phone number (with country code)', state.config?.testRecipient || '')
+    if (!phone) return
+    const normalized = normalizePhone(phone)
+    if (!normalized) {
+      toast('Enter a valid phone number', 'err')
+      return
+    }
+    if (!state.conversations.some((c) => c.phone === normalized)) {
+      state.conversations = [
+        { phone: normalized, lastText: null, lastAt: null, count: 0 },
+        ...state.conversations,
+      ]
+    }
+    state.selectedChatPhone = normalized
+    renderSection()
+  })
+
+  const form = document.getElementById('chat-form') as HTMLFormElement | null
+  const feedback = document.getElementById('chat-feedback')
+  const textArea = document.getElementById('chat-text') as HTMLTextAreaElement | null
+  const toInput = document.getElementById('chat-to') as HTMLInputElement | null
+
+  toInput?.addEventListener('change', () => {
+    const normalized = normalizePhone(toInput.value)
+    if (!normalized) return
+    state.selectedChatPhone = normalized
+    if (!state.conversations.some((c) => c.phone === normalized)) {
+      state.conversations = [
+        { phone: normalized, lastText: null, lastAt: null, count: 0 },
+        ...state.conversations,
+      ]
+    }
+  })
+
+  textArea?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      form?.requestSubmit()
+    }
+  })
+
+  form?.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const fd = new FormData(form)
+    const to = normalizePhone(String(fd.get('to') || ''))
+    const text = String(fd.get('text') || '').trim()
+    if (!to) {
+      setFeedback(feedback, 'Choose or enter a phone number first.', 'warn')
+      return
+    }
+    if (!text) {
+      setFeedback(feedback, 'Type a message first.', 'warn')
+      return
+    }
+    state.selectedChatPhone = to
+    await sendMessage({ to, text, type: 'text' }, feedback)
+    if (textArea) textArea.value = ''
+  })
+}
+
+function renderEvents() {
+  return `
+    <div class="card">
+      <h2>Event log</h2>
+      <div class="list">
+        ${
+          state.events.length === 0
+            ? `<p class="empty">Waiting for webhook POSTs and API sends…</p>`
+            : state.events
+                .map(
+                  (e) => `
+              <details class="event">
+                <summary>
+                  <div class="event-head">
+                    <span class="${eventPill(e.type)}">${escapeHtml(e.type)}</span>
+                    <span>${escapeHtml(formatTime(e.timestamp))}</span>
+                    <span>from ${escapeHtml(e.sender || '—')}</span>
+                    <span>to ${escapeHtml(e.recipient || '—')}</span>
+                    <span class="mono">${escapeHtml(e.messageId || '')}</span>
+                    ${e.status ? `<span class="pill gray">${escapeHtml(e.status)}</span>` : ''}
+                  </div>
+                </summary>
+                <pre>${escapeHtml(JSON.stringify(e.payload, null, 2))}</pre>
+              </details>`,
+                )
+                .join('')
+        }
+      </div>
+    </div>
+  `
+}
+
+function renderWebhook() {
+  const cfg = state.config
+  const callback = cfg?.callbackUrl || 'http://localhost:3001/webhooks/whatsapp'
+  const igCallback =
+    cfg?.instagramCallbackUrl ||
+    cfg?.instagram?.callbackUrl ||
+    'http://localhost:3001/webhooks/instagram'
+  const verify = cfg?.verifyToken || 'mero_whatsapp_webhook_secret_2026'
+  const igVerify = cfg?.instagram?.verifyToken || 'mero_instagram_webhook_secret_2026'
+  const verified = Boolean(cfg?.webhookVerifiedAt)
+  const igVerified = Boolean(cfg?.instagram?.webhookVerifiedAt)
+
+  return `
+    <div class="grid grid-2">
+      <div class="card">
+        <h2>Local webhooks</h2>
+        <div class="form-grid">
+          <div>
+            <div class="stat-label">WhatsApp verification</div>
+            <div>${statusBadge(verified ? true : false, 'Verified', 'Not verified yet')}</div>
+            <p class="empty">${escapeHtml(cfg?.webhookVerifiedAt ? `Last verified ${formatTime(cfg.webhookVerifiedAt)}` : 'Meta has not called GET /webhooks/whatsapp yet.')}</p>
+          </div>
+          <div>
+            <div class="stat-label">WhatsApp callback URL</div>
+            <div class="copy-row">
+              <code class="mono">${escapeHtml(callback)}</code>
+              <button class="btn" type="button" data-copy="${escapeHtml(callback)}" data-label="WhatsApp callback">Copy</button>
+            </div>
+          </div>
+          <div>
+            <div class="stat-label">Instagram verification</div>
+            <div>${statusBadge(igVerified ? true : false, 'Verified', 'Not verified yet')}</div>
+          </div>
+          <div>
+            <div class="stat-label">Instagram callback URL</div>
+            <div class="copy-row">
+              <code class="mono">${escapeHtml(igCallback)}</code>
+              <button class="btn" type="button" data-copy="${escapeHtml(igCallback)}" data-label="Instagram callback">Copy</button>
+            </div>
+          </div>
+          <div>
+            <div class="stat-label">WhatsApp verify token</div>
+            <div class="copy-row">
+              <code class="mono">${escapeHtml(verify)}</code>
+              <button class="btn" type="button" data-copy="${escapeHtml(verify)}" data-label="WhatsApp verify token">Copy</button>
+            </div>
+          </div>
+          <div>
+            <div class="stat-label">Instagram verify token</div>
+            <div class="copy-row">
+              <code class="mono">${escapeHtml(igVerify)}</code>
+              <button class="btn" type="button" data-copy="${escapeHtml(igVerify)}" data-label="Instagram verify token">Copy</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="webhook-base">Update public base URL</label>
+            <div class="copy-row">
+              <input id="webhook-base" value="${escapeHtml(cfg?.publicBaseUrl || '')}" placeholder="https://xxxx.trycloudflare.com" />
+              <button class="btn primary" type="button" id="save-webhook-base">Save</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Tunnel steps</h2>
+        <ol class="steps">
+          <li>Start the lab: <span class="mono">npm run dev:all</span></li>
+          <li>Expose port 3001: <span class="mono">cloudflared tunnel --url http://localhost:3001</span> (or <span class="mono">ngrok http 3001</span>)</li>
+          <li>Paste the https origin into Public base URL and save.</li>
+          <li>WhatsApp callback: <span class="mono">…/webhooks/whatsapp</span></li>
+          <li>Instagram callback: <span class="mono">…/webhooks/instagram</span></li>
+          <li>Subscribe Meta webhook fields for <span class="mono">messages</span> (WhatsApp + Instagram).</li>
+          <li>Connect each product under Integrations, then send a test message / DM.</li>
+        </ol>
+      </div>
+    </div>
+  `
+}
+
+function bindWebhook() {
+  app.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void copyText(btn.dataset.copy || '', btn.dataset.label || 'value')
+    })
+  })
+
+  document.getElementById('save-webhook-base')?.addEventListener('click', async () => {
+    const input = document.getElementById('webhook-base') as HTMLInputElement | null
+    const publicBaseUrl = input?.value.trim() || ''
+    try {
+      const result = await api.saveConfig({ publicBaseUrl })
+      state.config = result.config
+      toast('Public base URL saved')
+      renderSection()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Save failed', 'err')
+    }
+  })
+}
+
+function setFeedback(el: HTMLElement | null, message: string, kind?: 'ok' | 'err' | 'warn') {
+  if (!el) return
+  el.classList.remove('hidden', 'ok', 'err', 'warn')
+  if (kind) el.classList.add(kind)
+  el.textContent = message
+}
+
+async function refreshAll(showToast: boolean) {
+  state.loading = true
+  const refreshBtn = app.querySelector<HTMLButtonElement>('[data-action="refresh"]')
+  if (refreshBtn) {
+    refreshBtn.disabled = true
+    refreshBtn.textContent = 'Refreshing…'
+  }
+
+  try {
+    const [config, health, events, conversations, aiActivity] = await Promise.all([
+      api.getConfig(),
+      api.health(),
+      api.events(200),
+      api.conversations().catch(() => ({ conversations: [] as ConversationSummary[] })),
+      api.aiActivity(50).catch(() => ({ activities: [] as AiActivityEntry[], tools: [] as string[] })),
+    ])
+    state.config = config
+    state.health = health
+    state.events = events.events
+    state.conversations =
+      conversations.conversations.length > 0
+        ? conversations.conversations
+        : buildConversationsFromEvents(events.events)
+    state.aiActivities = aiActivity.activities
+    state.aiTools = aiActivity.tools || []
+    if (!state.selectedAiActivityId && state.aiActivities[0]) {
+      state.selectedAiActivityId = state.aiActivities[0].id
+    }
+    ensureSelectedChat()
+    if (showToast) toast('Refreshed')
+  } catch (err) {
+    toast(err instanceof Error ? err.message : 'Backend unreachable. Start the server on :3001', 'err')
+  } finally {
+    state.loading = false
+    renderShell()
+  }
+}
+
+function isFormDraftSection(section: Section = state.section) {
+  // Full re-render wipes radio/checkbox/textarea drafts on these pages.
+  return section === 'autoReply' || section === 'config' || section === 'send'
+}
+
+function startLiveUpdates() {
+  openEventStream((data) => {
+    const payload = data as {
+      kind?: string
+      event?: StoredEvent
+      webhookVerifiedAt?: string
+      activity?: AiActivityEntry
+    }
+    if (payload.kind === 'ai_activity' && payload.activity) {
+      state.aiActivities = [
+        payload.activity,
+        ...state.aiActivities.filter((a) => a.id !== payload.activity!.id),
+      ].slice(0, 80)
+      // Follow live runs (especially Ollama token streaming)
+      if (payload.activity.pending || payload.activity.streaming) {
+        state.selectedAiActivityId = payload.activity.id
+      }
+      // Paint from SSE state only - never full renderSection (that refetches + flashes Loading).
+      if (state.section === 'aiActivity') paintAiActivity()
+    }
+    if (payload.kind === 'ai_activity_cleared') {
+      state.aiActivities = []
+      state.selectedAiActivityId = ''
+      if (state.section === 'aiActivity') paintAiActivity()
+    }
+    if ((payload.kind === 'event' || payload.kind === 'event_update') && payload.event) {
+      if (payload.kind === 'event_update') upsertEvent(payload.event)
+      else mergeEvent(payload.event)
+      state.conversations = buildConversationsFromEvents(state.events)
+      if (payload.kind === 'event' && payload.event.type === 'incoming_message') {
+        const phone = contactPhoneForEvent(payload.event)
+        if (phone) state.selectedChatPhone = phone
+        if (state.config) {
+          state.config = {
+            ...state.config,
+            messagesReceived: state.config.messagesReceived + 1,
+          }
+        }
+      }
+      if (payload.kind === 'event' && payload.event.type === 'outgoing_message' && state.config) {
+        state.config = {
+          ...state.config,
+          messagesSent: state.config.messagesSent + 1,
+        }
+      }
+      if (payload.kind === 'event' && payload.event.type === 'webhook_verification' && state.config) {
+        state.config = {
+          ...state.config,
+          webhookVerifiedAt: payload.event.timestamp,
+        }
+      }
+      // Skip form pages so provider radios / knowledge edits are not reset mid-edit.
+      if (!isFormDraftSection()) renderSection()
+    }
+    if (payload.kind === 'health' && payload.webhookVerifiedAt && state.config) {
+      state.config = { ...state.config, webhookVerifiedAt: payload.webhookVerifiedAt }
+      if (state.section === 'overview' || state.section === 'webhook') renderSection()
+    }
+    if (payload.kind === 'connection') {
+      void api.getConfig().then((config) => {
+        state.config = config
+        if (state.section === 'integrations' || state.section === 'overview') renderSection()
+      })
+    }
+  })
+
+  // Fallback poll in case SSE drops
+  setInterval(() => {
+    void api
+      .events(50)
+      .then((res) => {
+        let changed = false
+        for (const event of [...res.events].reverse()) {
+          const before = state.events.length
+          mergeEvent(event)
+          if (state.events.length !== before) changed = true
+        }
+        if (state.config) {
+          state.config = {
+            ...state.config,
+            messagesSent: res.messagesSent,
+            messagesReceived: res.messagesReceived,
+            webhookVerifiedAt: res.webhookVerifiedAt,
+          }
+        }
+        if (changed && !isFormDraftSection()) renderSection()
+      })
+      .catch(() => {
+        // quiet - toast only on manual refresh
+      })
+  }, 8000)
+}
+
+document.title = 'WhatsApp Cloud Lab'
+renderShell()
+void refreshAll(false).then(() => startLiveUpdates())

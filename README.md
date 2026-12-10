@@ -1,0 +1,175 @@
+# WhatsApp Cloud Lab
+
+Local developer playground for Meta WhatsApp Cloud API.
+
+Send a message from the dashboard, reply from your phone, and watch webhook events appear live.
+
+## What this is
+
+- Vite + TypeScript frontend (vanilla, no React)
+- Express backend in `server/`
+- In-memory event store (no database, no auth)
+- Access tokens stay on the server only
+
+## Setup
+
+```bash
+cd whatsapp-meta-test
+npm install
+cd server && npm install && cd ..
+cp server/.env.example server/.env
+```
+
+Edit `server/.env` with your Meta credentials:
+
+```env
+WHATSAPP_ACCESS_TOKEN=
+WHATSAPP_PHONE_NUMBER_ID=
+WHATSAPP_BUSINESS_ACCOUNT_ID=
+WHATSAPP_VERIFY_TOKEN=mero_whatsapp_webhook_secret_2026
+WHATSAPP_API_VERSION=v21.0
+WHATSAPP_TEST_RECIPIENT=
+PUBLIC_BASE_URL=http://localhost:3001
+```
+
+## Start locally
+
+Run both processes:
+
+```bash
+cd whatsapp-meta-test
+npm run dev:all
+```
+
+Or separately:
+
+```bash
+# Terminal 1 — backend (port 3001)
+cd whatsapp-meta-test/server
+npm run dev
+
+# Terminal 2 — frontend (port 5173)
+cd whatsapp-meta-test
+npm run dev
+```
+
+Open http://localhost:5173
+
+Vite proxies `/api` and `/webhooks` to the Express server.
+
+## Webhook with Cloudflare / ngrok
+
+```bash
+# Prefer Cloudflare when ngrok already has another tunnel online:
+cloudflared tunnel --url http://localhost:3001
+
+# Or ngrok (one free agent endpoint at a time):
+ngrok http 3001
+```
+
+1. Copy the tunnel https origin into **Webhook setup → Public base URL** (or set `PUBLIC_BASE_URL` in `server/.env`).
+2. WhatsApp (Meta → WhatsApp → Configuration):
+   - Callback URL: `https://YOUR_TUNNEL/webhooks/whatsapp`
+   - Verify token: same as `WHATSAPP_VERIFY_TOKEN`
+3. Instagram (Meta → Instagram / App webhooks):
+   - Callback URL: `https://YOUR_TUNNEL/webhooks/instagram`
+   - Verify token: `INSTAGRAM_VERIFY_TOKEN` (defaults shown in Integrations)
+4. Subscribe to `messages` for each product.
+5. Connect WhatsApp / Instagram under **Integrations**.
+6. Send a WhatsApp message or Instagram DM and watch **Webhook events**.
+
+## API routes (backend)
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/webhooks/whatsapp` | Meta verify challenge |
+| POST | `/webhooks/whatsapp` | Incoming webhooks |
+| POST | `/api/whatsapp/send` | Send text / hello_world template |
+| GET | `/api/whatsapp/events` | In-memory events |
+| GET | `/api/whatsapp/events/stream` | SSE live updates |
+| GET/POST | `/api/whatsapp/config` | Safe config (token never returned) |
+| POST | `/api/whatsapp/connect` | Save credentials + live Meta verify + WABA subscribe |
+| POST | `/api/whatsapp/disconnect` | Clear token / phone IDs from memory |
+| GET/POST | `/api/whatsapp/subscribe-webhooks` | Check / enable WABA `subscribed_apps` (needed for receive) |
+| GET/POST | `/api/auto-reply` | Knowledge document + Groq/Gemini provider settings |
+| POST | `/api/auto-reply/test` | Test AI reply without sending WhatsApp |
+| GET | `/api/whatsapp/conversations` | Per-phone chat summaries |
+| GET | `/api/whatsapp/memory/:phone` | AI memory turns for one phone |
+| DELETE | `/api/whatsapp/memory/:phone` | Clear AI memory for one phone |
+| GET | `/api/whatsapp/health` | Backend + optional Graph check |
+| POST | `/api/whatsapp/test-connection` | Live Meta phone lookup |
+
+Chat memory is stored in `server/data/chat-memory.json` (per phone, survives restart).
+Default Slotani product knowledge is prefilled from `server/slotaniKnowledge.js` and saved to `server/data/knowledge-document.txt`.
+
+### Live booking / browse answers (QA public API)
+
+Auto-reply can call allowlisted **public** Slotani reads against QA:
+
+```env
+SLOTANI_API_BASE=https://qa.slotani.com/api/v1
+CF_ACCESS_CLIENT_ID=
+CF_ACCESS_CLIENT_SECRET=
+```
+
+Tools: browse/search + outlet public/slots/health/reviews, and **guest booking** over WhatsApp (email OTP):
+outlet → services → team → available time → name/Gmail → send OTP → verify → confirmation.
+Write allowlist is only `slot-holds`, `bookings/guest`, and `bookings/guest/verify` (no owner APIs).
+CF Access service tokens are required for QA (same as `frontend/.env`).
+Wizard state is stored per phone in `server/data/guest-booking-wizards.json`.
+
+Open sidebar **AI activity** for a live step-by-step timeline (% progress): receive → Whisper STT (voice) → AI reply → Slotani tools → TTS → WhatsApp send (`GET /api/ai-activity`, SSE `ai_activity`).
+
+Groq free-tier protection: requests are spaced (`GROQ_MIN_GAP_MS`), 429s are retried with backoff, then the lab falls back to Gemini when a Gemini key is configured.
+
+### Local chat: Ollama (qwen3:4b)
+
+Auto-reply can use a local Ollama model for **chat + tools** while **Whisper STT** and **Orpheus TTS** stay on Groq:
+
+```env
+AI_PROVIDER=ollama
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=qwen3:4b
+GROQ_API_KEY=   # still used for Whisper STT; TTS prefers Piper then Orpheus/gTTS
+```
+
+Or pick **Ollama** on the Auto-reply page (`qwen3:4b` recommended - supports tools for booking). Keep Ollama running.
+
+### Voice messages (Whisper in + Orpheus TTS out)
+
+**Incoming:** WhatsApp `type: "audio"` → Meta media download → Groq `whisper-large-v3` → same auto-reply pipeline as text.
+
+**Outgoing:** After the LLM reply, optional Groq Orpheus TTS (`canopylabs/orpheus-v1-english`) → WAV chunks (max 200 chars each) → ffmpeg OGG/Opus → WhatsApp media upload → `audio` message with `voice: true`.
+
+```env
+GROQ_API_KEY=
+GROQ_WHISPER_MODEL=whisper-large-v3
+GROQ_TTS_MODEL=canopylabs/orpheus-v1-english
+GROQ_TTS_VOICE=hannah
+AUTO_REPLY_RESPONSE_MODE=text
+WHATSAPP_MEDIA_MAX_BYTES=16777216
+```
+
+Reply mode (Auto-reply page, also `AUTO_REPLY_RESPONSE_MODE`):
+
+| Mode | Behavior |
+| --- | --- |
+| `text` | Text only (default) |
+| `voice` | Voice note only. Does **not** send the AI answer as text. Pick TTS engine in Auto-reply: **Local (Piper)**, **Groq (Orpheus)**, or **Auto** (`TTS_PROVIDER` / `ttsProvider`) |
+| `both` | Text + voice note |
+
+Local Piper (no apt needed) lives under `server/bin/piper/` with voice models in `voices/`. English: `en_US-lessac-medium`. Hindi onnx is downloaded but may crash on this Piper build; Devanagari replies use gTTS instead.
+
+- Requires `ffmpeg` on the server (WAV→OGG/Opus). Audio is never stored permanently.
+- First use of Orpheus **requires** accepting model terms in the Groq console (org admin): https://console.groq.com/playground?model=canopylabs%2Forpheus-v1-english — until then TTS fails and the lab sends **text fallback** (this looks like “voice mode not working”). Use Auto-reply → **Test TTS** to verify.
+- Incoming transcription failures get a short fallback; TTS failures never regenerate the LLM answer.
+- Chat UI: inbound Voice · Processing/Completed/Failed; outbound AI voice pill; HTML5 player when a short-lived clip is available (`GET /api/whatsapp/audio/:clipId`).
+
+**Test with a real phone:** set reply mode to Voice or Text + Voice, enable auto-reply, message the business number, confirm text and/or voice note arrive.
+
+## Security notes
+
+- Do not put permanent tokens in `VITE_*` env vars.
+- `GET /api/whatsapp/config` returns a masked token only.
+- Browser code calls the local backend, never Graph API with the raw token.
+- Keep `CF_ACCESS_*` and AI keys in `server/.env` only.
