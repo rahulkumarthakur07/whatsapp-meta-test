@@ -55,7 +55,7 @@ npm run dev
 
 Open http://localhost:5173
 
-Vite proxies `/api` and `/webhooks` to the Express server.
+Vite proxies `/api`, `/webhooks`, and `/auth` to the Express server.
 
 ## Webhook with Cloudflare / ngrok
 
@@ -67,16 +67,41 @@ cloudflared tunnel --url http://localhost:3001
 ngrok http 3001
 ```
 
-1. Copy the tunnel https origin into **Webhook setup → Public base URL** (or set `PUBLIC_BASE_URL` in `server/.env`).
-2. WhatsApp (Meta → WhatsApp → Configuration):
-   - Callback URL: `https://YOUR_TUNNEL/webhooks/whatsapp`
-   - Verify token: same as `WHATSAPP_VERIFY_TOKEN`
-3. Instagram (Meta → Instagram / App webhooks):
-   - Callback URL: `https://YOUR_TUNNEL/webhooks/instagram`
-   - Verify token: `INSTAGRAM_VERIFY_TOKEN` (defaults shown in Integrations)
-4. Subscribe to `messages` for each product.
-5. Connect WhatsApp / Instagram under **Integrations**.
-6. Send a WhatsApp message or Instagram DM and watch **Webhook events**.
+1. Open **Integrations**. The top card shows both callback URLs, verify tokens, and **Public base URL**.
+2. Paste the tunnel https origin into **Public base URL** and click **Save** (or set `PUBLIC_BASE_URL` in `server/.env`).
+3. Copy WhatsApp / Instagram callbacks into Meta Developer Console webhooks.
+4. In Meta → Instagram webhooks: subscribe object `instagram`, field `messages` (and WhatsApp `messages` too).
+5. Open sidebar **Playground settings** and save Meta App ID + App Secret (and any custom key/value options). These persist in `server/data/playground-settings.json` - not `.env`.
+6. On Integrations → **Login, redirect & privacy URLs**, copy:
+   - Valid OAuth Redirect URI → Instagram Login
+   - Facebook Login Redirect URI → Facebook Login settings
+   - Deauthorize Callback URL
+   - Data Deletion Request URL
+7. Use **Open Instagram Login** (or paste a Page token under Connect Instagram).
+8. Send a WhatsApp message or Instagram DM and watch **Webhook events**.
+
+## Playground settings (sidebar)
+
+Use the UI for lab config. Env vars are optional first-boot seeds only.
+
+| Setting | Where |
+| --- | --- |
+| Meta App ID / Secret / IG scopes | Sidebar → Playground settings |
+| Custom key/value options | Same page (extensible bag) |
+| Persist file | `server/data/playground-settings.json` (gitignored) |
+
+## Instagram Login URLs (Meta App Dashboard)
+
+All built from **Public base URL** on Integrations:
+
+| Meta field | Lab path |
+| --- | --- |
+| Webhook callback | `/webhooks/instagram` |
+| Instagram OAuth redirect | `/auth/instagram/callback` |
+| Facebook Login redirect | `/auth/facebook/callback` |
+| Deauthorize callback | `/auth/instagram/deauthorize` |
+| Data deletion request | `/auth/instagram/data-deletion` |
+| Start login (302) | `/auth/instagram/login` |
 
 ## API routes (backend)
 
@@ -98,6 +123,15 @@ ngrok http 3001
 | DELETE | `/api/whatsapp/memory/:phone` | Clear AI memory for one phone |
 | GET | `/api/whatsapp/health` | Backend + optional Graph check |
 | POST | `/api/whatsapp/test-connection` | Live Meta phone lookup |
+| GET/POST | `/api/playground/settings` | Meta App + custom playground options (disk) |
+| GET/POST | `/api/instagram/config` | Instagram safe config (App fields sync from playground) |
+| POST | `/api/instagram/connect` | Page/token connect + live IG user lookup |
+| GET | `/auth/instagram/login` | Redirect into Instagram Login |
+| GET | `/auth/instagram/callback` | OAuth code → short/long-lived token |
+| GET | `/auth/facebook/callback` | Facebook Login code → user token |
+| POST | `/auth/instagram/deauthorize` | Meta deauthorize callback |
+| POST | `/auth/instagram/data-deletion` | Meta data deletion callback |
+| GET/POST | `/webhooks/instagram` | Instagram webhook verify + receive |
 
 Chat memory is stored in `server/data/chat-memory.json` (per phone, survives restart).
 Default Slotani product knowledge is prefilled from `server/slotaniKnowledge.js` and saved to `server/data/knowledge-document.txt`.

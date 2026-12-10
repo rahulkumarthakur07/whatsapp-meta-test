@@ -6,12 +6,15 @@ import {
   type ConversationSummary,
   type HealthResponse,
   type InstagramSafeConfig,
+  type PlaygroundCustomEntry,
+  type PlaygroundSettingsSafe,
   type SafeConfig,
   type StoredEvent,
 } from './api'
 
 type Section =
   | 'overview'
+  | 'playground'
   | 'integrations'
   | 'autoReply'
   | 'aiActivity'
@@ -25,6 +28,10 @@ const SECTION_META: Record<Section, { title: string; subtitle: string }> = {
   overview: {
     title: 'Overview',
     subtitle: 'Connection status and recent activity from your local Meta playground.',
+  },
+  playground: {
+    title: 'Playground settings',
+    subtitle: 'Meta App ID, secrets, and custom lab options. Saved on disk - not in .env.',
   },
   integrations: {
     title: 'Integrations',
@@ -63,6 +70,7 @@ const SECTION_META: Record<Section, { title: string; subtitle: string }> = {
 const state = {
   section: 'overview' as Section,
   config: null as SafeConfig | null,
+  playground: null as PlaygroundSettingsSafe | null,
   health: null as HealthResponse | null,
   events: [] as StoredEvent[],
   conversations: [] as ConversationSummary[],
@@ -252,6 +260,7 @@ function renderShell() {
         </div>
         <nav class="nav">
           ${navButton('overview', 'Overview')}
+          ${navButton('playground', 'Playground settings')}
           ${navButton('integrations', 'Integrations')}
           ${navButton('autoReply', 'Auto-reply')}
           ${navButton('aiActivity', 'AI activity')}
@@ -262,8 +271,8 @@ function renderShell() {
           ${navButton('webhook', 'Webhook setup')}
         </nav>
         <div class="sidebar-foot">
-          Tokens stay on the server.<br />
-          Events are in-memory only.
+          Playground settings persist on disk.<br />
+          Tokens stay on the server.
         </div>
       </aside>
       <div class="main">
@@ -328,6 +337,10 @@ function renderSection() {
       content.innerHTML = renderOverview()
       bindOverview()
       break
+    case 'playground':
+      content.innerHTML = renderPlayground()
+      bindPlayground()
+      break
     case 'integrations':
       content.innerHTML = renderIntegrations()
       bindIntegrations()
@@ -383,6 +396,208 @@ function bindOverview() {
     state.section = 'integrations'
     state.showConnectForm = !(state.config?.connected)
     renderShell()
+  })
+}
+
+function renderPlayground() {
+  const pg = state.playground
+  const entries: PlaygroundCustomEntry[] =
+    pg?.customEntries?.length
+      ? pg.customEntries
+      : Object.entries(pg?.custom || {}).map(([key, value]) => ({ key, value }))
+  const rows =
+    entries.length > 0
+      ? entries
+          .map(
+            (row, index) => `
+      <div class="custom-kv-row" data-custom-index="${index}">
+        <input class="custom-key" name="customKey" value="${escapeHtml(row.key)}" placeholder="key" />
+        <input class="custom-value" name="customValue" value="${escapeHtml(row.value)}" placeholder="value" />
+        <button class="btn danger" type="button" data-action="remove-custom-row" aria-label="Remove">Remove</button>
+      </div>
+    `,
+          )
+          .join('')
+      : `<p class="empty custom-kv-empty">No custom fields yet. Add keys for future lab options.</p>`
+
+  return `
+    <div class="playground-page">
+      <section class="card">
+        <div class="integrations-hero-top">
+          <div>
+            <p class="integrations-kicker">Local lab store</p>
+            <h2>Playground settings</h2>
+            <p class="empty integrations-hero-lead">
+              Saved to <span class="mono">${escapeHtml(pg?.file || 'server/data/playground-settings.json')}</span>.
+              Prefer this over <span class="mono">.env</span> for Meta App credentials and custom options.
+            </p>
+          </div>
+          ${
+            pg?.updatedAt
+              ? `<div class="mini-status"><span>Last saved</span><strong class="mono sm">${escapeHtml(formatTime(pg.updatedAt))}</strong></div>`
+              : ''
+          }
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Meta App</h2>
+        <p class="empty">Used for Instagram Login, Facebook Login, and privacy callbacks on Integrations.</p>
+        <form id="playground-meta-form" class="form-grid">
+          <div class="grid grid-2">
+            <div class="field">
+              <label for="pg-meta-app-id">Meta App ID</label>
+              <input id="pg-meta-app-id" name="metaAppId" value="${escapeHtml(pg?.metaAppId || '')}" placeholder="From Meta Developer → App settings" />
+            </div>
+            <div class="field">
+              <label for="pg-meta-app-secret">Meta App Secret</label>
+              <div class="token-row">
+                <input id="pg-meta-app-secret" name="metaAppSecret" type="password" value="" placeholder="${pg?.hasMetaAppSecret ? 'Saved (' + escapeHtml(pg?.metaAppSecretMasked || '••••') + ') - leave blank to keep' : 'App secret from Meta'}" autocomplete="off" />
+                <button class="btn" type="button" data-action="toggle-pg-secret">Show</button>
+              </div>
+            </div>
+          </div>
+          <div class="field">
+            <label for="pg-ig-scopes">Instagram Login scopes (comma-separated)</label>
+            <input id="pg-ig-scopes" name="instagramOauthScopes" value="${escapeHtml(pg?.instagramOauthScopes || 'instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments,instagram_business_content_publish')}" />
+          </div>
+          <div class="field">
+            <label for="pg-notes">Notes (optional)</label>
+            <textarea id="pg-notes" name="notes" rows="3" placeholder="e.g. which Meta app, which tunnel, test account">${escapeHtml(pg?.notes || '')}</textarea>
+          </div>
+          <div class="row">
+            <button class="btn primary" type="submit">Save Meta App settings</button>
+            <button class="btn" type="button" id="playground-open-integrations">Open Integrations URLs</button>
+          </div>
+          <div id="playground-meta-feedback" class="feedback hidden"></div>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="row between">
+          <div>
+            <h2>Custom options</h2>
+            <p class="empty">Free key/value bag for future playground features. Survives restarts.</p>
+          </div>
+          <button class="btn" type="button" id="playground-add-custom">Add field</button>
+        </div>
+        <form id="playground-custom-form" class="form-grid">
+          <div id="playground-custom-rows" class="custom-kv-list">
+            ${rows}
+          </div>
+          <div class="row">
+            <button class="btn primary" type="submit">Save custom options</button>
+          </div>
+          <div id="playground-custom-feedback" class="feedback hidden"></div>
+        </form>
+      </section>
+    </div>
+  `
+}
+
+function bindPlayground() {
+  const secretInput = document.getElementById('pg-meta-app-secret') as HTMLInputElement | null
+  document.querySelector('[data-action="toggle-pg-secret"]')?.addEventListener('click', (e) => {
+    const btn = e.currentTarget as HTMLButtonElement
+    if (!secretInput) return
+    const show = secretInput.type === 'password'
+    secretInput.type = show ? 'text' : 'password'
+    btn.textContent = show ? 'Hide' : 'Show'
+  })
+
+  document.getElementById('playground-open-integrations')?.addEventListener('click', () => {
+    state.section = 'integrations'
+    renderShell()
+  })
+
+  document.getElementById('playground-meta-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const form = e.currentTarget as HTMLFormElement
+    const feedback = document.getElementById('playground-meta-feedback')
+    const fd = new FormData(form)
+    const payload: {
+      metaAppId: string
+      instagramOauthScopes: string
+      notes: string
+      metaAppSecret?: string
+    } = {
+      metaAppId: String(fd.get('metaAppId') || '').trim(),
+      instagramOauthScopes: String(fd.get('instagramOauthScopes') || '').trim(),
+      notes: String(fd.get('notes') || ''),
+    }
+    const secret = String(fd.get('metaAppSecret') || '').trim()
+    if (secret) payload.metaAppSecret = secret
+    try {
+      setFeedback(feedback, 'Saving…')
+      const result = await api.savePlaygroundSettings(payload)
+      state.playground = result.settings
+      if (result.instagram && state.config) {
+        state.config = { ...state.config, instagram: result.instagram }
+      }
+      if (secretInput) secretInput.value = ''
+      setFeedback(feedback, 'Meta App settings saved to playground store.', 'ok')
+      toast('Playground Meta App saved')
+      renderSection()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Save failed'
+      setFeedback(feedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+
+  const customRows = document.getElementById('playground-custom-rows')
+
+  document.getElementById('playground-add-custom')?.addEventListener('click', () => {
+    if (!customRows) return
+    customRows.querySelector('.custom-kv-empty')?.remove()
+    const wrap = document.createElement('div')
+    wrap.className = 'custom-kv-row'
+    wrap.innerHTML = `
+      <input class="custom-key" name="customKey" value="" placeholder="key" />
+      <input class="custom-value" name="customValue" value="" placeholder="value" />
+      <button class="btn danger" type="button" data-action="remove-custom-row" aria-label="Remove">Remove</button>
+    `
+    customRows.appendChild(wrap)
+    wrap.querySelector('[data-action="remove-custom-row"]')?.addEventListener('click', () => {
+      wrap.remove()
+      if (customRows && !customRows.querySelector('.custom-kv-row')) {
+        customRows.innerHTML = `<p class="empty custom-kv-empty">No custom fields yet. Add keys for future lab options.</p>`
+      }
+    })
+  })
+
+  customRows?.querySelectorAll('[data-action="remove-custom-row"]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const row = (btn as HTMLElement).closest('.custom-kv-row')
+      row?.remove()
+      if (customRows && !customRows.querySelector('.custom-kv-row')) {
+        customRows.innerHTML = `<p class="empty custom-kv-empty">No custom fields yet. Add keys for future lab options.</p>`
+      }
+    })
+  })
+
+  document.getElementById('playground-custom-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const feedback = document.getElementById('playground-custom-feedback')
+    const customEntries: PlaygroundCustomEntry[] = []
+    customRows?.querySelectorAll('.custom-kv-row').forEach((row) => {
+      const key = (row.querySelector('.custom-key') as HTMLInputElement | null)?.value.trim() || ''
+      const value = (row.querySelector('.custom-value') as HTMLInputElement | null)?.value || ''
+      if (!key) return
+      customEntries.push({ key, value })
+    })
+    try {
+      setFeedback(feedback, 'Saving…')
+      const result = await api.savePlaygroundSettings({ customEntries })
+      state.playground = result.settings
+      setFeedback(feedback, `Saved ${customEntries.length} custom field(s).`, 'ok')
+      toast('Custom playground options saved')
+      renderSection()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Save failed'
+      setFeedback(feedback, message, 'err')
+      toast(message, 'err')
+    }
   })
 }
 
@@ -480,255 +695,396 @@ function renderIntegrations() {
   const ig = (cfg?.instagram || null) as InstagramSafeConfig | null
   const igConnected = Boolean(ig?.connected)
   const showIgForm = state.showIgConnectForm || !igConnected
+  const waCallback = cfg?.callbackUrl || 'http://localhost:3001/webhooks/whatsapp'
+  const igCallback =
+    cfg?.instagramCallbackUrl ||
+    ig?.callbackUrl ||
+    'http://localhost:3001/webhooks/instagram'
+  const waVerify = cfg?.verifyToken || 'mero_whatsapp_webhook_secret_2026'
+  const igVerify = ig?.verifyToken || 'mero_instagram_webhook_secret_2026'
+  const waVerified = Boolean(cfg?.webhookVerifiedAt)
+  const igVerified = Boolean(ig?.webhookVerifiedAt)
+  const igOauthRedirect =
+    ig?.oauthRedirectUri || `${(cfg?.publicBaseUrl || 'http://localhost:3001').replace(/\/$/, '')}/auth/instagram/callback`
+  const igFbRedirect =
+    ig?.facebookLoginRedirectUri ||
+    `${(cfg?.publicBaseUrl || 'http://localhost:3001').replace(/\/$/, '')}/auth/facebook/callback`
+  const igDeauth =
+    ig?.deauthorizeCallbackUrl ||
+    `${(cfg?.publicBaseUrl || 'http://localhost:3001').replace(/\/$/, '')}/auth/instagram/deauthorize`
+  const igDataDeletion =
+    ig?.dataDeletionRequestUrl ||
+    `${(cfg?.publicBaseUrl || 'http://localhost:3001').replace(/\/$/, '')}/auth/instagram/data-deletion`
+  const igLoginStart =
+    ig?.loginStartUrl ||
+    `${(cfg?.publicBaseUrl || 'http://localhost:3001').replace(/\/$/, '')}/auth/instagram/login`
+  const igLoginUrl = ig?.instagramLoginUrl || null
+  const fbLoginUrl = ig?.facebookLoginDialogUrl || null
+  const igScopes =
+    ig?.scopes ||
+    'instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments,instagram_business_content_publish'
+  const copyRow = (label: string, value: string, hint = '') => `
+    <div class="meta-url-row">
+      <div class="meta-url-label">
+        <span class="stat-label">${escapeHtml(label)}</span>
+        ${hint ? `<span class="empty meta-url-hint">${escapeHtml(hint)}</span>` : ''}
+      </div>
+      <div class="copy-row">
+        <code class="mono">${escapeHtml(value)}</code>
+        <button class="btn" type="button" data-copy="${escapeHtml(value)}" data-label="${escapeHtml(label)}">Copy</button>
+      </div>
+    </div>
+  `
 
   return `
-    <div class="grid grid-2">
-      <div class="card integration-card">
-        <div class="integration-head">
-          <div class="integration-icon" aria-hidden="true">WA</div>
+    <div class="integrations-page">
+      <section class="card integrations-hero">
+        <div class="integrations-hero-top">
           <div>
-            <h2>WhatsApp Cloud API</h2>
-            <p class="empty" style="margin:0.15rem 0 0">Meta Graph API for send, receive, and status webhooks.</p>
+            <p class="integrations-kicker">Meta Developer Console</p>
+            <h2>Webhook callback URLs</h2>
+            <p class="empty integrations-hero-lead">
+              Paste these into Meta as Callback URL. Public base must be your live tunnel HTTPS origin.
+            </p>
           </div>
-          ${statusBadge(connected, 'Connected', 'Not connected')}
+          <div class="integrations-hero-status">
+            <div class="mini-status">
+              <span>WhatsApp</span>
+              ${statusBadge(waVerified, 'Verified', 'Not verified')}
+            </div>
+            <div class="mini-status">
+              <span>Instagram</span>
+              ${statusBadge(igVerified, 'Verified', 'Not verified')}
+            </div>
+          </div>
+        </div>
+
+        <div class="callback-grid">
+          <div class="callback-tile wa">
+            <div class="callback-tile-head">
+              <strong>WhatsApp</strong>
+              <span class="mono sm">/webhooks/whatsapp</span>
+            </div>
+            <div class="copy-row">
+              <code class="mono">${escapeHtml(waCallback)}</code>
+              <button class="btn" type="button" data-copy="${escapeHtml(waCallback)}" data-label="WhatsApp callback">Copy</button>
+            </div>
+            <div class="callback-meta">
+              <span class="stat-label">Verify token</span>
+              <div class="copy-row">
+                <code class="mono">${escapeHtml(waVerify)}</code>
+                <button class="btn" type="button" data-copy="${escapeHtml(waVerify)}" data-label="WhatsApp verify token">Copy</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="callback-tile ig">
+            <div class="callback-tile-head">
+              <strong>Instagram</strong>
+              <span class="mono sm">/webhooks/instagram</span>
+            </div>
+            <div class="copy-row">
+              <code class="mono">${escapeHtml(igCallback)}</code>
+              <button class="btn" type="button" data-copy="${escapeHtml(igCallback)}" data-label="Instagram callback">Copy</button>
+            </div>
+            <div class="callback-meta">
+              <span class="stat-label">Verify token</span>
+              <div class="copy-row">
+                <code class="mono">${escapeHtml(igVerify)}</code>
+                <button class="btn" type="button" data-copy="${escapeHtml(igVerify)}" data-label="Instagram verify token">Copy</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="field public-base-field">
+          <label for="integrations-webhook-base">Public base URL (tunnel origin)</label>
+          <div class="copy-row">
+            <input id="integrations-webhook-base" value="${escapeHtml(cfg?.publicBaseUrl || '')}" placeholder="https://xxxx.trycloudflare.com" />
+            <button class="btn primary" type="button" id="integrations-save-webhook-base">Save</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card ig-meta-app-card">
+        <div class="integrations-hero-top">
+          <div>
+            <p class="integrations-kicker">Instagram product</p>
+            <h2>Login, redirect &amp; privacy URLs</h2>
+            <p class="empty integrations-hero-lead">
+              App ID and secret live under <strong>Playground settings</strong> (sidebar).
+              Paste the URLs below into Meta App Dashboard.
+            </p>
+          </div>
+          <div class="row">
+            <button class="btn" type="button" id="goto-playground-settings">Edit in Playground settings</button>
+            <a class="btn primary ${igLoginUrl ? '' : 'disabled'}" href="${igLoginUrl || '#'}" ${igLoginUrl ? 'target="_blank" rel="noreferrer"' : 'aria-disabled="true"'}>Open Instagram Login</a>
+            <a class="btn ${fbLoginUrl ? '' : 'disabled'}" href="${fbLoginUrl || '#'}" ${fbLoginUrl ? 'target="_blank" rel="noreferrer"' : 'aria-disabled="true"'}>Open Facebook Login</a>
+          </div>
+        </div>
+
+        <div class="mini-status-row">
+          <div class="mini-status">
+            <span>Meta App ID</span>
+            <strong class="mono sm">${escapeHtml(ig?.appId || state.playground?.metaAppId || 'Not set')}</strong>
+          </div>
+          <div class="mini-status">
+            <span>App secret</span>
+            <strong class="mono sm">${ig?.hasAppSecret || state.playground?.hasMetaAppSecret ? escapeHtml(ig?.appSecretMasked || state.playground?.metaAppSecretMasked || 'Saved') : 'Not set'}</strong>
+          </div>
+          <div class="mini-status">
+            <span>Scopes</span>
+            <strong class="mono sm">${escapeHtml((igScopes || '').slice(0, 42))}${(igScopes || '').length > 42 ? '…' : ''}</strong>
+          </div>
+        </div>
+
+        <div class="meta-url-list">
+          ${copyRow('Instagram Login URL', igLoginUrl || '(set App ID in Playground settings)', 'instagram.com/oauth/authorize')}
+          ${copyRow('Valid OAuth Redirect URI', igOauthRedirect, 'Instagram API with Instagram Login')}
+          ${copyRow('Facebook Login Redirect URI', igFbRedirect, 'Facebook Login for Business / Page tokens')}
+          ${copyRow('Deauthorize Callback URL', igDeauth, 'Facebook Login → Settings')}
+          ${copyRow('Data Deletion Request URL', igDataDeletion, 'App → Settings → Basic')}
+          ${copyRow('Webhook Callback URL', igCallback, 'Instagram → Webhooks')}
+          ${copyRow('Lab login start URL', igLoginStart, '302 redirect into Instagram Login')}
         </div>
 
         ${
-          connected
+          (ig?.recentOauthEvents && ig.recentOauthEvents.length) ||
+          (ig?.recentPrivacyEvents && ig.recentPrivacyEvents.length)
             ? `
-          <div class="form-grid" style="margin-top:0.85rem">
-            <div>
-              <div class="stat-label">Business name</div>
-              <div class="stat-value sm">${escapeHtml(cfg?.verifiedName || '—')}</div>
+          <div class="ig-event-panels grid grid-2">
+            <div class="receive-panel">
+              <div class="stat-label">Recent OAuth</div>
+              <ul class="ig-event-list">
+                ${(ig?.recentOauthEvents || [])
+                  .slice(0, 5)
+                  .map(
+                    (e) =>
+                      `<li><span class="mono sm">${escapeHtml(String(e.at || ''))}</span> ${escapeHtml(String(e.kind || ''))}</li>`,
+                  )
+                  .join('')}
+              </ul>
             </div>
-            <div>
-              <div class="stat-label">Display phone</div>
-              <div class="stat-value sm mono">${escapeHtml(cfg?.displayPhoneNumber || '—')}</div>
+            <div class="receive-panel">
+              <div class="stat-label">Deauthorize / data deletion</div>
+              <ul class="ig-event-list">
+                ${(ig?.recentPrivacyEvents || [])
+                  .slice(0, 5)
+                  .map(
+                    (e) =>
+                      `<li><span class="mono sm">${escapeHtml(String(e.at || ''))}</span> ${escapeHtml(String(e.kind || ''))}${e.confirmationCode ? ` · ${escapeHtml(String(e.confirmationCode))}` : ''}</li>`,
+                  )
+                  .join('') || '<li class="empty">None yet</li>'}
+              </ul>
             </div>
-            <div>
-              <div class="stat-label">Phone Number ID</div>
-              <div class="stat-value sm mono">${escapeHtml(cfg?.phoneNumberId || '—')}</div>
-            </div>
-            <div>
-              <div class="stat-label">Connected at</div>
-              <div class="stat-value sm">${escapeHtml(formatTime(cfg?.connectedAt))}</div>
-            </div>
-            <div>
-              <div class="stat-label">Access token</div>
-              <div class="stat-value sm mono">${escapeHtml(cfg?.accessTokenMasked || '—')}</div>
-            </div>
-          </div>
-          <div class="row" style="margin-top:1rem">
-            <button class="btn primary" type="button" id="integration-test">Test connection</button>
-            <button class="btn" type="button" id="integration-reconnect">Reconnect</button>
-            <button class="btn danger" type="button" id="integration-disconnect">Disconnect</button>
-          </div>
-          `
-            : `
-          <p class="empty" style="margin-top:0.85rem">
-            Paste a temporary or system user token from Meta Developer Console to connect this lab.
-          </p>
-          <div class="row" style="margin-top:0.85rem">
-            <button class="btn primary" type="button" id="integration-start-connect">Connect WhatsApp</button>
           </div>
           `
+            : ''
         }
-        <div id="integration-feedback" class="feedback hidden" style="margin-top:0.85rem"></div>
-      </div>
+      </section>
 
-      <div class="card integration-card">
-        <div class="integration-head">
-          <div class="integration-icon" aria-hidden="true">IG</div>
-          <div>
-            <h2>Instagram Messaging API</h2>
-            <p class="empty" style="margin:0.15rem 0 0">Connect an IG Professional account via Meta Graph for DMs.</p>
+      <div class="grid grid-2 integrations-products">
+        <article class="card integration-card channel-wa">
+          <div class="integration-head">
+            <div class="integration-icon wa" aria-hidden="true">WA</div>
+            <div class="integration-head-copy">
+              <h2>WhatsApp Cloud API</h2>
+              <p class="empty">Send, receive, and status webhooks via Meta Graph.</p>
+            </div>
+            ${statusBadge(connected, 'Connected', 'Not connected')}
           </div>
-          ${statusBadge(igConnected, 'Connected', 'Not connected')}
-        </div>
-        ${
-          igConnected
-            ? `
-          <div class="form-grid" style="margin-top:0.85rem">
-            <div>
-              <div class="stat-label">Username</div>
-              <div class="stat-value sm">@${escapeHtml(ig?.username || '—')}</div>
-            </div>
-            <div>
-              <div class="stat-label">Name</div>
-              <div class="stat-value sm">${escapeHtml(ig?.name || '—')}</div>
-            </div>
-            <div>
-              <div class="stat-label">IG User ID</div>
-              <div class="stat-value sm mono">${escapeHtml(ig?.igUserId || '—')}</div>
-            </div>
-            <div>
-              <div class="stat-label">Access token</div>
-              <div class="stat-value sm mono">${escapeHtml(ig?.accessTokenMasked || '—')}</div>
-            </div>
-            <div>
-              <div class="stat-label">Webhook POSTs</div>
-              <div class="stat-value sm">${ig?.webhookPostsReceived ?? 0}</div>
-            </div>
-            <div>
-              <div class="stat-label">Callback URL</div>
-              <div class="stat-value sm mono">${escapeHtml(ig?.callbackUrl || cfg?.instagramCallbackUrl || '—')}</div>
-            </div>
-          </div>
-          <div class="row" style="margin-top:1rem">
-            <button class="btn primary" type="button" id="ig-integration-test">Test connection</button>
-            <button class="btn" type="button" id="ig-integration-reconnect">Reconnect</button>
-            <button class="btn danger" type="button" id="ig-integration-disconnect">Disconnect</button>
-          </div>
-          `
-            : `
-          <p class="empty" style="margin-top:0.85rem">
-            Use a Page access token with Instagram Messaging permissions and your Instagram User ID.
-          </p>
-          <div class="row" style="margin-top:0.85rem">
-            <button class="btn primary" type="button" id="ig-integration-start-connect">Connect Instagram</button>
-          </div>
-          `
-        }
-        <div id="ig-integration-feedback" class="feedback hidden" style="margin-top:0.85rem"></div>
-      </div>
-    </div>
 
-    <div class="grid grid-2" style="margin-top:1rem">
-      <div class="card">
-        <h2>Incoming messages (required)</h2>
-        <div class="form-grid">
-          <div>
-            <div class="stat-label">WABA subscribed to app</div>
-            <div>${statusBadge(
-              cfg?.wabaSubscribed === null ? null : Boolean(cfg?.wabaSubscribed),
-              'Subscribed',
-              'Not subscribed',
-              'Unknown',
-            )}</div>
-            ${
-              cfg?.wabaSubscribeError
-                ? `<p class="empty" style="color:var(--danger)">${escapeHtml(cfg.wabaSubscribeError)}</p>`
-                : `<p class="empty">${escapeHtml(cfg?.wabaSubscribedAt ? `Last checked ${formatTime(cfg.wabaSubscribedAt)}` : 'Send will work without this. Receive will not.')}</p>`
-            }
-          </div>
-          <div>
-            <div class="stat-label">Webhook POSTs received</div>
-            <div class="stat-value sm">${cfg?.webhookPostsReceived ?? 0}</div>
-          </div>
-          <div>
-            <div class="stat-label">WABA ID</div>
-            <div class="stat-value sm mono">${escapeHtml(cfg?.businessAccountId || '—')}</div>
-          </div>
-        </div>
-        <div class="row" style="margin-top:1rem">
-          <button class="btn primary" type="button" id="integration-subscribe" ${connected ? '' : 'disabled'}>Enable incoming webhooks</button>
-          <button class="btn" type="button" id="integration-check-subscribe" ${connected ? '' : 'disabled'}>Check subscription</button>
-        </div>
-        <ol class="steps" style="margin-top:1rem">
-          <li>Click <strong>Enable incoming webhooks</strong> (calls Meta <span class="mono">/{WABA_ID}/subscribed_apps</span>).</li>
-          <li>In Meta App → WhatsApp → Configuration → Webhook fields, turn on <span class="mono">messages</span>.</li>
-          <li>From your phone, message <strong>${escapeHtml(cfg?.displayPhoneNumber || 'your business number')}</strong>.</li>
-          <li>Watch Incoming messages / Webhook events update.</li>
-        </ol>
-      </div>
-
-      <div class="card">
-        <h2>Instagram webhook</h2>
-        <div class="form-grid">
-          <div>
-            <div class="stat-label">Verification</div>
-            <div>${statusBadge(ig?.webhookVerifiedAt ? true : false, 'Verified', 'Not verified yet')}</div>
-          </div>
-          <div>
+          <div class="callback-inline">
             <div class="stat-label">Callback URL</div>
-            <div class="stat-value sm mono">${escapeHtml(ig?.callbackUrl || cfg?.instagramCallbackUrl || '—')}</div>
+            <div class="copy-row">
+              <code class="mono">${escapeHtml(waCallback)}</code>
+              <button class="btn" type="button" data-copy="${escapeHtml(waCallback)}" data-label="WhatsApp callback">Copy</button>
+            </div>
           </div>
-          <div>
-            <div class="stat-label">Verify token</div>
-            <div class="stat-value sm mono">${escapeHtml(ig?.verifyToken || '—')}</div>
+
+          ${
+            connected
+              ? `
+            <div class="product-stats">
+              <div><span class="stat-label">Business</span><div class="stat-value sm">${escapeHtml(cfg?.verifiedName || '—')}</div></div>
+              <div><span class="stat-label">Phone</span><div class="stat-value sm mono">${escapeHtml(cfg?.displayPhoneNumber || '—')}</div></div>
+              <div><span class="stat-label">Phone Number ID</span><div class="stat-value sm mono">${escapeHtml(cfg?.phoneNumberId || '—')}</div></div>
+              <div><span class="stat-label">WABA ID</span><div class="stat-value sm mono">${escapeHtml(cfg?.businessAccountId || '—')}</div></div>
+              <div><span class="stat-label">Token</span><div class="stat-value sm mono">${escapeHtml(cfg?.accessTokenMasked || '—')}</div></div>
+              <div><span class="stat-label">Webhook POSTs</span><div class="stat-value sm">${cfg?.webhookPostsReceived ?? 0}</div></div>
+            </div>
+            <div class="receive-panel">
+              <div class="row between">
+                <div>
+                  <div class="stat-label">Incoming (WABA subscribed_apps)</div>
+                  ${statusBadge(
+                    cfg?.wabaSubscribed === null ? null : Boolean(cfg?.wabaSubscribed),
+                    'Subscribed',
+                    'Not subscribed',
+                    'Unknown',
+                  )}
+                </div>
+                <div class="row">
+                  <button class="btn primary" type="button" id="integration-subscribe">Enable receive</button>
+                  <button class="btn" type="button" id="integration-check-subscribe">Check</button>
+                </div>
+              </div>
+              <p class="empty">${
+                cfg?.wabaSubscribeError
+                  ? escapeHtml(cfg.wabaSubscribeError)
+                  : escapeHtml(
+                      cfg?.wabaSubscribedAt
+                        ? `Last checked ${formatTime(cfg.wabaSubscribedAt)}`
+                        : 'Send works without this. Receive needs subscription + Meta messages field.',
+                    )
+              }</p>
+            </div>
+            <div class="row product-actions">
+              <button class="btn primary" type="button" id="integration-test">Test</button>
+              <button class="btn" type="button" id="integration-reconnect">Reconnect</button>
+              <button class="btn danger" type="button" id="integration-disconnect">Disconnect</button>
+            </div>
+            `
+              : `
+            <p class="empty channel-hint">Paste a Meta temporary or system-user token, Phone Number ID, and WABA ID.</p>
+            <div class="row product-actions">
+              <button class="btn primary" type="button" id="integration-start-connect">Connect WhatsApp</button>
+            </div>
+            `
+          }
+          <div id="integration-feedback" class="feedback hidden"></div>
+        </article>
+
+        <article class="card integration-card channel-ig">
+          <div class="integration-head">
+            <div class="integration-icon ig" aria-hidden="true">IG</div>
+            <div class="integration-head-copy">
+              <h2>Instagram Messaging</h2>
+              <p class="empty">Professional account DMs via Meta Graph.</p>
+            </div>
+            ${statusBadge(igConnected, 'Connected', 'Not connected')}
           </div>
-        </div>
-        <ol class="steps" style="margin-top:1rem">
-          <li>Set Public base URL (Webhook setup) to your tunnel HTTPS origin.</li>
-          <li>In Meta App → Instagram → Webhooks (or App webhooks), callback = <span class="mono">…/webhooks/instagram</span>.</li>
-          <li>Subscribe object <span class="mono">instagram</span> and field <span class="mono">messages</span>.</li>
-          <li>DM the connected Instagram account and watch Webhook events.</li>
-        </ol>
+
+          <div class="callback-inline">
+            <div class="stat-label">Webhook callback</div>
+            <div class="copy-row">
+              <code class="mono">${escapeHtml(igCallback)}</code>
+              <button class="btn" type="button" data-copy="${escapeHtml(igCallback)}" data-label="Instagram callback">Copy</button>
+            </div>
+            <div class="stat-label oauth-redirect-label">OAuth redirect</div>
+            <div class="copy-row">
+              <code class="mono">${escapeHtml(igOauthRedirect)}</code>
+              <button class="btn" type="button" data-copy="${escapeHtml(igOauthRedirect)}" data-label="OAuth redirect">Copy</button>
+            </div>
+          </div>
+
+          ${
+            igConnected
+              ? `
+            <div class="product-stats">
+              <div><span class="stat-label">Username</span><div class="stat-value sm">@${escapeHtml(ig?.username || '-')}</div></div>
+              <div><span class="stat-label">Name</span><div class="stat-value sm">${escapeHtml(ig?.name || '-')}</div></div>
+              <div><span class="stat-label">IG User ID</span><div class="stat-value sm mono">${escapeHtml(ig?.igUserId || '-')}</div></div>
+              <div><span class="stat-label">Page ID</span><div class="stat-value sm mono">${escapeHtml(ig?.pageId || '-')}</div></div>
+              <div><span class="stat-label">App ID</span><div class="stat-value sm mono">${escapeHtml(ig?.appId || '-')}</div></div>
+              <div><span class="stat-label">Token</span><div class="stat-value sm mono">${escapeHtml(ig?.accessTokenMasked || '-')}</div></div>
+              <div><span class="stat-label">Webhook POSTs</span><div class="stat-value sm">${ig?.webhookPostsReceived ?? 0}</div></div>
+            </div>
+            <div class="receive-panel">
+              <div class="stat-label">Webhook verification</div>
+              ${statusBadge(igVerified, 'Verified', 'Not verified yet')}
+              <p class="empty">In Meta, subscribe object <span class="mono">instagram</span> and field <span class="mono">messages</span>.</p>
+            </div>
+            <div class="row product-actions">
+              <button class="btn primary" type="button" id="ig-integration-test">Test</button>
+              <button class="btn" type="button" id="ig-integration-reconnect">Reconnect</button>
+              <button class="btn danger" type="button" id="ig-integration-disconnect">Disconnect</button>
+            </div>
+            `
+              : `
+            <p class="empty channel-hint">Use a Page access token with Instagram messaging permissions and your IG User ID.</p>
+            <div class="row product-actions">
+              <button class="btn primary" type="button" id="ig-integration-start-connect">Connect Instagram</button>
+            </div>
+            `
+          }
+          <div id="ig-integration-feedback" class="feedback hidden"></div>
+        </article>
       </div>
-    </div>
 
-    <div class="card ${showForm ? '' : 'hidden'}" id="connect-form-card">
-      <h2>${connected ? 'Reconnect WhatsApp' : 'Connect WhatsApp'}</h2>
-      <form id="connect-form" class="form-grid">
-        <div class="field">
-          <label for="connect-token">WhatsApp access token</label>
-          <div class="token-row">
-            <input id="connect-token" name="accessToken" type="password" placeholder="Paste token from Meta" autocomplete="off" required />
-            <button class="btn" type="button" data-action="toggle-connect-token">Show</button>
-          </div>
-        </div>
-        <div class="grid grid-2">
+      <div class="card ${showForm ? '' : 'hidden'}" id="connect-form-card">
+        <h2>${connected ? 'Reconnect WhatsApp' : 'Connect WhatsApp'}</h2>
+        <form id="connect-form" class="form-grid">
           <div class="field">
-            <label for="connect-phone">Phone Number ID</label>
-            <input id="connect-phone" name="phoneNumberId" value="${escapeHtml(cfg?.phoneNumberId || '')}" required />
+            <label for="connect-token">WhatsApp access token</label>
+            <div class="token-row">
+              <input id="connect-token" name="accessToken" type="password" placeholder="Paste token from Meta" autocomplete="off" required />
+              <button class="btn" type="button" data-action="toggle-connect-token">Show</button>
+            </div>
           </div>
-          <div class="field">
-            <label for="connect-waba">WhatsApp Business Account ID (required for receive)</label>
-            <input id="connect-waba" name="businessAccountId" value="${escapeHtml(cfg?.businessAccountId || '')}" required />
+          <div class="grid grid-2">
+            <div class="field">
+              <label for="connect-phone">Phone Number ID</label>
+              <input id="connect-phone" name="phoneNumberId" value="${escapeHtml(cfg?.phoneNumberId || '')}" required />
+            </div>
+            <div class="field">
+              <label for="connect-waba">WhatsApp Business Account ID (required for receive)</label>
+              <input id="connect-waba" name="businessAccountId" value="${escapeHtml(cfg?.businessAccountId || '')}" required />
+            </div>
           </div>
-        </div>
-        <div class="grid grid-2">
-          <div class="field">
-            <label for="connect-version">API version</label>
-            <input id="connect-version" name="apiVersion" value="${escapeHtml(cfg?.apiVersion || 'v21.0')}" />
+          <div class="grid grid-2">
+            <div class="field">
+              <label for="connect-version">API version</label>
+              <input id="connect-version" name="apiVersion" value="${escapeHtml(cfg?.apiVersion || 'v21.0')}" />
+            </div>
+            <div class="field">
+              <label for="connect-recipient">Test recipient phone</label>
+              <input id="connect-recipient" name="testRecipient" value="${escapeHtml(cfg?.testRecipient || '')}" placeholder="97798XXXXXXXX" />
+            </div>
           </div>
-          <div class="field">
-            <label for="connect-recipient">Test recipient phone</label>
-            <input id="connect-recipient" name="testRecipient" value="${escapeHtml(cfg?.testRecipient || '')}" placeholder="97798XXXXXXXX" />
+          <div class="row">
+            <button class="btn primary" type="submit" id="connect-submit">Connect</button>
+            <button class="btn" type="button" id="connect-cancel">Cancel</button>
           </div>
-        </div>
-        <div class="row">
-          <button class="btn primary" type="submit" id="connect-submit">Connect</button>
-          <button class="btn" type="button" id="connect-cancel">Cancel</button>
-        </div>
-      </form>
-    </div>
+        </form>
+      </div>
 
-    <div class="card ${showIgForm ? '' : 'hidden'}" id="ig-connect-form-card" style="margin-top:1rem">
-      <h2>${igConnected ? 'Reconnect Instagram' : 'Connect Instagram'}</h2>
-      <form id="ig-connect-form" class="form-grid">
-        <div class="field">
-          <label for="ig-connect-token">Instagram / Page access token</label>
-          <div class="token-row">
-            <input id="ig-connect-token" name="accessToken" type="password" placeholder="Paste Page access token" autocomplete="off" required />
-            <button class="btn" type="button" data-action="toggle-ig-connect-token">Show</button>
-          </div>
-        </div>
-        <div class="grid grid-2">
+      <div class="card ${showIgForm ? '' : 'hidden'}" id="ig-connect-form-card">
+        <h2>${igConnected ? 'Reconnect Instagram' : 'Connect Instagram'}</h2>
+        <form id="ig-connect-form" class="form-grid">
           <div class="field">
-            <label for="ig-connect-user">Instagram User ID (IG User ID)</label>
-            <input id="ig-connect-user" name="igUserId" value="${escapeHtml(ig?.igUserId || '')}" required />
+            <label for="ig-connect-token">Instagram / Page access token</label>
+            <div class="token-row">
+              <input id="ig-connect-token" name="accessToken" type="password" placeholder="Paste Page access token" autocomplete="off" required />
+              <button class="btn" type="button" data-action="toggle-ig-connect-token">Show</button>
+            </div>
           </div>
-          <div class="field">
-            <label for="ig-connect-page">Facebook Page ID (optional)</label>
-            <input id="ig-connect-page" name="pageId" value="${escapeHtml(ig?.pageId || '')}" />
+          <div class="grid grid-2">
+            <div class="field">
+              <label for="ig-connect-user">Instagram User ID (IG User ID)</label>
+              <input id="ig-connect-user" name="igUserId" value="${escapeHtml(ig?.igUserId || '')}" required />
+            </div>
+            <div class="field">
+              <label for="ig-connect-page">Facebook Page ID (optional)</label>
+              <input id="ig-connect-page" name="pageId" value="${escapeHtml(ig?.pageId || '')}" />
+            </div>
           </div>
-        </div>
-        <div class="grid grid-2">
-          <div class="field">
-            <label for="ig-connect-version">API version</label>
-            <input id="ig-connect-version" name="apiVersion" value="${escapeHtml(ig?.apiVersion || 'v21.0')}" />
+          <div class="grid grid-2">
+            <div class="field">
+              <label for="ig-connect-version">API version</label>
+              <input id="ig-connect-version" name="apiVersion" value="${escapeHtml(ig?.apiVersion || 'v21.0')}" />
+            </div>
+            <div class="field">
+              <label for="ig-connect-recipient">Test recipient IGSID</label>
+              <input id="ig-connect-recipient" name="testRecipientIgsid" value="${escapeHtml(ig?.testRecipientIgsid || '')}" placeholder="Instagram-scoped user id" />
+            </div>
           </div>
-          <div class="field">
-            <label for="ig-connect-recipient">Test recipient IGSID</label>
-            <input id="ig-connect-recipient" name="testRecipientIgsid" value="${escapeHtml(ig?.testRecipientIgsid || '')}" placeholder="Instagram-scoped user id" />
+          <div class="row">
+            <button class="btn primary" type="submit" id="ig-connect-submit">Connect Instagram</button>
+            <button class="btn" type="button" id="ig-connect-cancel">Cancel</button>
           </div>
-        </div>
-        <div class="row">
-          <button class="btn primary" type="submit" id="ig-connect-submit">Connect Instagram</button>
-          <button class="btn" type="button" id="ig-connect-cancel">Cancel</button>
-        </div>
-      </form>
+        </form>
+      </div>
     </div>
   `
 }
@@ -738,6 +1094,30 @@ function bindIntegrations() {
   const igFeedback = document.getElementById('ig-integration-feedback')
   const tokenInput = document.getElementById('connect-token') as HTMLInputElement | null
   const igTokenInput = document.getElementById('ig-connect-token') as HTMLInputElement | null
+
+  app.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void copyText(btn.dataset.copy || '', btn.dataset.label || 'value')
+    })
+  })
+
+  document.getElementById('integrations-save-webhook-base')?.addEventListener('click', async () => {
+    const input = document.getElementById('integrations-webhook-base') as HTMLInputElement | null
+    const publicBaseUrl = input?.value.trim() || ''
+    try {
+      const result = await api.saveConfig({ publicBaseUrl })
+      state.config = result.config
+      toast('Public base URL saved')
+      renderSection()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Save failed', 'err')
+    }
+  })
+
+  document.getElementById('goto-playground-settings')?.addEventListener('click', () => {
+    state.section = 'playground'
+    renderShell()
+  })
 
   document.getElementById('integration-start-connect')?.addEventListener('click', () => {
     state.showConnectForm = true
@@ -2278,14 +2658,16 @@ async function refreshAll(showToast: boolean) {
   }
 
   try {
-    const [config, health, events, conversations, aiActivity] = await Promise.all([
+    const [config, health, events, conversations, aiActivity, playground] = await Promise.all([
       api.getConfig(),
       api.health(),
       api.events(200),
       api.conversations().catch(() => ({ conversations: [] as ConversationSummary[] })),
       api.aiActivity(50).catch(() => ({ activities: [] as AiActivityEntry[], tools: [] as string[] })),
+      api.getPlaygroundSettings().catch(() => null),
     ])
     state.config = config
+    state.playground = playground?.settings || state.playground
     state.health = health
     state.events = events.events
     state.conversations =
@@ -2309,7 +2691,12 @@ async function refreshAll(showToast: boolean) {
 
 function isFormDraftSection(section: Section = state.section) {
   // Full re-render wipes radio/checkbox/textarea drafts on these pages.
-  return section === 'autoReply' || section === 'config' || section === 'send'
+  return (
+    section === 'autoReply' ||
+    section === 'config' ||
+    section === 'send' ||
+    section === 'playground'
+  )
 }
 
 function startLiveUpdates() {

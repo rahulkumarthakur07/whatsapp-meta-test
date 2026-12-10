@@ -45,6 +45,7 @@ import { synthesizeSpeechFallback } from './ttsFallback.js'
 import { piperAvailable, synthesizeSpeechWithPiper } from './piperTts.js'
 import { getChatAudioClip, storeChatAudioClip } from './chatAudioStore.js'
 import { registerInstagramRoutes } from './instagram.js'
+import { createPlaygroundSettingsStore } from './playgroundSettings.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 dotenv.config({ path: path.join(__dirname, '.env') })
@@ -52,6 +53,7 @@ const DATA_DIR = path.join(__dirname, 'data')
 const MEMORY_FILE = path.join(DATA_DIR, 'chat-memory.json')
 const KNOWLEDGE_FILE = path.join(DATA_DIR, 'knowledge-document.txt')
 const AUTO_REPLY_SETTINGS_FILE = path.join(DATA_DIR, 'auto-reply-settings.json')
+const playgroundSettings = createPlaygroundSettingsStore(DATA_DIR)
 
 const app = express()
 const PORT = Number(process.env.PORT || 3001)
@@ -451,6 +453,7 @@ loadChatHistoriesFromDisk()
 
 app.use(cors({ origin: true }))
 app.use(express.json({ limit: '2mb' }))
+app.use(express.urlencoded({ extended: true }))
 
 function nowIso() {
   return new Date().toISOString()
@@ -539,6 +542,34 @@ const instagramApi = registerInstagramRoutes(app, {
   pushEvent,
   broadcastSse,
   getPublicBaseUrl: () => config.publicBaseUrl,
+  getMetaApp: () => playgroundSettings.getMetaApp(),
+  saveMetaApp: (patch) => playgroundSettings.applyMetaAppPatch(patch),
+})
+
+app.get('/api/playground/settings', (_req, res) => {
+  res.json({ ok: true, settings: playgroundSettings.safe() })
+})
+
+app.post('/api/playground/settings', (req, res) => {
+  playgroundSettings.update(req.body || {})
+  // Keep Instagram login URLs in sync with saved Meta App fields
+  const meta = playgroundSettings.getMetaApp()
+  instagramApi.safeConfig()
+  pushEvent({
+    type: 'raw_webhook',
+    messageText: 'Playground settings updated',
+    payload: {
+      source: 'playground_settings',
+      metaAppId: meta.appId || null,
+      hasMetaAppSecret: Boolean(meta.appSecret),
+      customKeys: Object.keys(playgroundSettings.get().custom),
+    },
+  })
+  res.json({
+    ok: true,
+    settings: playgroundSettings.safe(),
+    instagram: instagramApi.safeConfig(),
+  })
 })
 
 function safeConfig() {

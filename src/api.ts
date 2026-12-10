@@ -33,6 +33,19 @@ export type InstagramSafeConfig = {
   verifyToken: string
   publicBaseUrl: string
   callbackUrl: string
+  webhookCallbackUrl?: string
+  oauthRedirectUri?: string
+  facebookLoginRedirectUri?: string
+  deauthorizeCallbackUrl?: string
+  dataDeletionRequestUrl?: string
+  loginStartUrl?: string
+  instagramLoginUrl?: string | null
+  facebookLoginDialogUrl?: string | null
+  scopes?: string
+  appId?: string | null
+  hasAppSecret?: boolean
+  appSecretMasked?: string | null
+  oauthState?: string
   hasAccessToken: boolean
   accessTokenMasked: string | null
   connected: boolean
@@ -43,6 +56,8 @@ export type InstagramSafeConfig = {
   webhookPostsReceived: number
   messagesSent: number
   messagesReceived: number
+  recentOauthEvents?: Array<Record<string, unknown>>
+  recentPrivacyEvents?: Array<Record<string, unknown>>
 }
 
 export type SafeConfig = {
@@ -219,6 +234,30 @@ export type ConfigUpdate = {
   publicBaseUrl?: string
 }
 
+export type PlaygroundCustomEntry = { key: string; value: string }
+
+export type PlaygroundSettingsSafe = {
+  metaAppId: string | null
+  hasMetaAppSecret: boolean
+  metaAppSecretMasked: string | null
+  instagramOauthScopes: string
+  notes: string
+  custom: Record<string, string>
+  customEntries: PlaygroundCustomEntry[]
+  updatedAt: string | null
+  file: string
+  source: string
+}
+
+export type PlaygroundSettingsUpdate = {
+  metaAppId?: string
+  metaAppSecret?: string
+  instagramOauthScopes?: string
+  notes?: string
+  custom?: Record<string, string>
+  customEntries?: PlaygroundCustomEntry[]
+}
+
 export const api = {
   health: () => request<HealthResponse>('/api/whatsapp/health'),
   getConfig: () => request<SafeConfig>('/api/whatsapp/config'),
@@ -249,6 +288,17 @@ export const api = {
       method: 'POST',
       body: '{}',
     }),
+  getPlaygroundSettings: () =>
+    request<{ ok: boolean; settings: PlaygroundSettingsSafe }>('/api/playground/settings'),
+  savePlaygroundSettings: (body: PlaygroundSettingsUpdate) =>
+    request<{
+      ok: boolean
+      settings: PlaygroundSettingsSafe
+      instagram?: InstagramSafeConfig
+    }>('/api/playground/settings', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   getInstagramConfig: () => request<InstagramSafeConfig>('/api/instagram/config'),
   connectInstagram: (body: {
     accessToken?: string
@@ -257,6 +307,9 @@ export const api = {
     apiVersion?: string
     testRecipientIgsid?: string
     verifyToken?: string
+    appId?: string
+    appSecret?: string
+    scopes?: string
   }) =>
     request<{
       ok: boolean
@@ -266,6 +319,21 @@ export const api = {
       meta?: unknown
       config: InstagramSafeConfig
     }>('/api/instagram/connect', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  saveInstagramConfig: (body: {
+    appId?: string
+    appSecret?: string
+    scopes?: string
+    verifyToken?: string
+    igUserId?: string
+    pageId?: string
+    apiVersion?: string
+    testRecipientIgsid?: string
+    accessToken?: string
+  }) =>
+    request<{ ok: boolean; config: InstagramSafeConfig }>('/api/instagram/config', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
