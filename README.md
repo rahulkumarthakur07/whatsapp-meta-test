@@ -69,32 +69,35 @@ ngrok http 3001
 
 ### End-to-end Instagram Messaging setup
 
-1. Start a tunnel and **open the lab UI through that HTTPS URL** (callbacks/OAuth use the hosted origin automatically).
-2. **Playground settings**: save Meta App ID + App Secret.
-3. **Integrations** shows **Hosted as (auto)** - no need to paste a public base URL.
-4. Section **2. Instagram Login**: copy **OAuth Redirect URI** into Meta → Instagram → Valid OAuth Redirect URIs.
-5. Section **3. Generate Login URL**: click Generate, copy Login URL (or Open Instagram Login).
-6. Complete Instagram Login in the browser. Lab stores an encrypted long-lived token + account profile.
-7. Section **5. Webhook configuration**: copy Callback URL + Verify Token into Meta → Instagram → Webhooks.
-8. In Meta, subscribe object `instagram` and field `messages` (plus any others you need).
-9. Section **6. Webhook subscriptions**: select fields → **Subscribe on Meta** (`/{ig-user-id}/subscribed_apps`).
-10. Send a DM to the connected Instagram Professional account. Watch **Webhook events** / Chat.
+1. Open the lab on your **public HTTPS domain** (not localhost). If Callback URLs still show `localhost:3001`, open sidebar **Instagram** → **Use this site domain** (or Playground → Public site domain).
+2. **Playground settings**: save Instagram / Meta App ID + App Secret + public site domain.
+3. Sidebar **Instagram** (one screen, Meta step names):
+   1. Set up Instagram business login
+   2. OAuth redirect URIs → paste into Meta Valid OAuth Redirect URIs
+   3. Generate Business Login URL → Open Instagram Login
+   4. Connected Instagram professional account (after code exchange)
+   5. Configure webhooks → Callback URL + Verify token into Meta
+   6. Subscribe to webhook fields → Subscribe on Meta
+   7. Test Instagram messaging
+   8. Deauthorize and data deletion callbacks
+4. Send a DM to the connected Instagram Professional account. Watch **Webhook events** / Chat.
 
 ### Meta Developer Dashboard checklist
 
 | Meta field | Lab value |
 | --- | --- |
 | App ID / App Secret | Playground settings |
-| Valid OAuth Redirect URI | Integrations §2 (copy button) |
-| Instagram Login URL | Integrations §3 (Generate) |
-| Webhook callback URL | `{PUBLIC_BASE}/webhooks/instagram` |
-| Webhook verify token | Integrations §5 (Copy / Regenerate) |
+| Public site domain | Playground / Instagram → Use this site domain |
+| Valid OAuth Redirect URI | Instagram §2 (copy button) |
+| Business Login URL | Instagram §3 (Generate) |
+| Webhook callback URL | `{PUBLIC_BASE}/webhooks/instagram` (Instagram §5) |
+| Webhook verify token | Instagram §5 (Copy / Regenerate) |
 | Webhook object / fields | `instagram` + `messages` (etc.) |
 
 ### Testing OAuth
 
-1. Generate Login URL (fresh `state`).
-2. Complete Login → success page → Integrations shows username + token expiry.
+1. Generate Business Login URL (fresh `state`).
+2. Complete Login → success page → Instagram screen shows username + token expiry.
 3. **Refresh long-lived token** should extend expiry.
 4. **Disconnect** clears encrypted token from `server/data/instagram-connection.json`.
 
@@ -114,6 +117,7 @@ Production public messaging usually needs Meta App Review for Instagram permissi
 | Setting | Where |
 | --- | --- |
 | Meta App ID / Secret / IG scopes | Sidebar → Playground settings |
+| Public site domain | Same page (also `POST /api/lab/public-base`) |
 | Custom key/value options | Same page |
 | Persist file | `server/data/playground-settings.json` (gitignored) |
 | Encrypted IG token | `server/data/instagram-connection.json` |
@@ -150,7 +154,8 @@ Production public messaging usually needs Meta App Review for Instagram permissi
 | DELETE | `/api/whatsapp/memory/:phone` | Clear AI memory for one phone |
 | GET | `/api/whatsapp/health` | Backend + optional Graph check |
 | POST | `/api/whatsapp/test-connection` | Live Meta phone lookup |
-| GET/POST | `/api/playground/settings` | Meta App + custom playground options (disk) |
+| GET/POST | `/api/playground/settings` | Meta App + public site domain + custom options (disk) |
+| POST | `/api/lab/public-base` | Lock Callback/OAuth URLs to the browser's public domain |
 | GET/POST | `/api/instagram/config` | Instagram safe config (no secrets) |
 | POST | `/api/instagram/oauth/login-url` | Mint CSRF state + Login URL |
 | POST | `/api/instagram/verify-token/regenerate` | New webhook verify token |

@@ -18,6 +18,7 @@ const DEFAULT_IG_SCOPES = [
  * @property {string} metaAppId
  * @property {string} metaAppSecret
  * @property {string} instagramOauthScopes
+ * @property {string} publicBaseUrl
  * @property {string} notes
  * @property {Record<string, string>} custom
  * @property {string | null} updatedAt
@@ -35,6 +36,7 @@ export function createPlaygroundSettingsStore(dataDir) {
       metaAppId: process.env.META_APP_ID || process.env.INSTAGRAM_APP_ID || '',
       metaAppSecret: process.env.META_APP_SECRET || process.env.INSTAGRAM_APP_SECRET || '',
       instagramOauthScopes: (process.env.INSTAGRAM_OAUTH_SCOPES || DEFAULT_IG_SCOPES).trim(),
+      publicBaseUrl: (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, ''),
       notes: '',
       custom: {},
       updatedAt: null,
@@ -65,6 +67,10 @@ export function createPlaygroundSettingsStore(dataDir) {
           typeof raw.instagramOauthScopes === 'string' && raw.instagramOauthScopes.trim()
             ? raw.instagramOauthScopes.trim()
             : base.instagramOauthScopes,
+        publicBaseUrl:
+          typeof raw.publicBaseUrl === 'string' && raw.publicBaseUrl.trim()
+            ? raw.publicBaseUrl.trim().replace(/\/$/, '')
+            : base.publicBaseUrl,
         notes: typeof raw.notes === 'string' ? raw.notes : '',
         custom,
         updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
@@ -107,6 +113,7 @@ export function createPlaygroundSettingsStore(dataDir) {
       hasMetaAppSecret: Boolean(settings.metaAppSecret),
       metaAppSecretMasked: maskSecret(settings.metaAppSecret),
       instagramOauthScopes: settings.instagramOauthScopes || DEFAULT_IG_SCOPES,
+      publicBaseUrl: settings.publicBaseUrl || null,
       notes: settings.notes || '',
       custom: { ...settings.custom },
       customEntries: Object.entries(settings.custom).map(([key, value]) => ({ key, value })),
@@ -135,6 +142,10 @@ export function createPlaygroundSettingsStore(dataDir) {
         .map((s) => s.trim())
         .filter(Boolean)
         .join(',')
+    }
+    if (typeof body.publicBaseUrl === 'string') {
+      const next = body.publicBaseUrl.trim().replace(/\/$/, '')
+      settings.publicBaseUrl = next
     }
     if (typeof body.notes === 'string') {
       settings.notes = body.notes

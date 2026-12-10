@@ -8,13 +8,13 @@ function labPublicOrigin() {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const origin = labPublicOrigin()
+  const headers = new Headers(init?.headers || {})
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  if (origin) headers.set('X-Lab-Public-Origin', origin)
+
   const response = await fetch(`${API_BASE}${path}`, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(origin ? { 'X-Lab-Public-Origin': origin } : {}),
-      ...(init?.headers || {}),
-    },
     ...init,
+    headers,
   })
 
   const text = await response.text()
@@ -28,6 +28,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     const err = data as { error?: string } | null
     throw new Error(err?.error || `Request failed (${response.status})`)
+  }
+
+  if (data === null || typeof data !== 'object') {
+    throw new Error(`Empty or invalid JSON from ${path}`)
   }
 
   return data as T
@@ -265,6 +269,7 @@ export type PlaygroundSettingsSafe = {
   hasMetaAppSecret: boolean
   metaAppSecretMasked: string | null
   instagramOauthScopes: string
+  publicBaseUrl?: string | null
   notes: string
   custom: Record<string, string>
   customEntries: PlaygroundCustomEntry[]
@@ -277,6 +282,7 @@ export type PlaygroundSettingsUpdate = {
   metaAppId?: string
   metaAppSecret?: string
   instagramOauthScopes?: string
+  publicBaseUrl?: string
   notes?: string
   custom?: Record<string, string>
   customEntries?: PlaygroundCustomEntry[]
@@ -318,10 +324,22 @@ export const api = {
     request<{
       ok: boolean
       settings: PlaygroundSettingsSafe
+      config?: SafeConfig
       instagram?: InstagramSafeConfig
     }>('/api/playground/settings', {
       method: 'POST',
       body: JSON.stringify(body),
+    }),
+  setPublicBaseUrl: (publicBaseUrl: string, allowLocal = false) =>
+    request<{
+      ok: boolean
+      publicBaseUrl?: string
+      error?: string
+      config?: SafeConfig
+      settings?: PlaygroundSettingsSafe
+    }>('/api/lab/public-base', {
+      method: 'POST',
+      body: JSON.stringify({ publicBaseUrl, allowLocal }),
     }),
   getInstagramConfig: () => request<InstagramSafeConfig>('/api/instagram/config'),
   connectInstagram: (body: {

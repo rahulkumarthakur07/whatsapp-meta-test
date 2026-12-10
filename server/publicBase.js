@@ -1,6 +1,7 @@
 /**
  * Resolve the public origin this lab is hosted on.
  * Prefer the browser Origin (X-Lab-Public-Origin), then proxy headers, then Host.
+ * Never let localhost win when a real public domain is known.
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -23,6 +24,36 @@ export function normalizeOrigin(value) {
 }
 
 /**
+ * @param {string | undefined | null} value
+ */
+export function isLocalOrigin(value) {
+  const origin = normalizeOrigin(value) || String(value || '').replace(/\/$/, '')
+  if (!origin) return true
+  try {
+    const host = new URL(origin).hostname
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1'
+  } catch {
+    return /^(localhost|127\.0\.0\.1|::1)(:\d+)?$/i.test(origin)
+  }
+}
+
+/**
+ * Pick the best public base from candidates (first non-local wins, else first non-empty).
+ * @param {...(string | undefined | null)} candidates
+ */
+export function pickBestPublicBase(...candidates) {
+  /** @type {string[]} */
+  const normalized = []
+  for (const c of candidates) {
+    const n = normalizeOrigin(c)
+    if (n) normalized.push(n)
+  }
+  const publicOne = normalized.find((o) => !isLocalOrigin(o))
+  if (publicOne) return publicOne
+  return normalized[0] || ''
+}
+
+/**
  * @param {import('express').Request} req
  */
 export function detectPublicBaseFromRequest(req) {
@@ -32,11 +63,23 @@ export function detectPublicBaseFromRequest(req) {
   const fromOrigin = normalizeOrigin(req.get('origin'))
   if (fromOrigin) return fromOrigin
 
+  const referer = req.get('referer')
+  if (referer) {
+    const fromReferer = normalizeOrigin(referer)
+    if (fromReferer) return fromReferer
+  }
+
   const forwardedHost = String(req.get('x-forwarded-host') || '')
     .split(',')[0]
     .trim()
   const host = forwardedHost || String(req.get('host') || '').trim()
   if (!host) return ''
+
+  // If Host is only the internal Node bind (localhost:3001) behind a reverse proxy
+  // without X-Forwarded-Host, do not treat that as the public site domain.
+  if (/^(localhost|127\.0\.0\.1|::1)(:\d+)?$/i.test(host) && !forwardedHost) {
+    return ''
+  }
 
   const forwardedProto = String(req.get('x-forwarded-proto') || '')
     .split(',')[0]
@@ -72,13 +115,13 @@ export function shouldAdoptPublicBase(current, detected) {
   const cur = normalizeOrigin(current) || current
   if (next === cur) return false
 
-  const nextLocal = /^(https?:\/\/)?(localhost|127\.0\.0\.1)(:\d+)?$/i.test(next)
-  const curLocal = !cur || /^(https?:\/\/)?(localhost|127\.0\.0\.1)(:\d+)?$/i.test(cur)
+  const nextLocal = isLocalOrigin(next)
+  const curLocal = !cur || isLocalOrigin(cur)
 
-  // Always follow the browser/tunnel origin for this request's URL building.
-  // Persist when moving to a public host, or when both are local (port change).
+  // Always adopt a real public host.
   if (!nextLocal) return true
+  // Allow local port changes only when current is also local.
   if (curLocal) return true
-  // Do not overwrite a saved public tunnel with localhost when someone opens UI locally.
+  // Do not overwrite a saved public tunnel/domain with localhost.
   return false
 }

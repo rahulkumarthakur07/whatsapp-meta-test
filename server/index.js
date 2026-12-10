@@ -49,7 +49,9 @@ import { createPlaygroundSettingsStore } from './playgroundSettings.js'
 import {
   detectPublicBaseFromRequest,
   getRequestPublicBaseUrl,
+  isLocalOrigin,
   normalizeOrigin,
+  pickBestPublicBase,
   publicBaseContext,
   shouldAdoptPublicBase,
 } from './publicBase.js'
@@ -107,7 +109,33 @@ const config = {
   verifyToken: process.env.WHATSAPP_VERIFY_TOKEN || 'mero_whatsapp_webhook_secret_2026',
   apiVersion: process.env.WHATSAPP_API_VERSION || 'v21.0',
   testRecipient: process.env.WHATSAPP_TEST_RECIPIENT || '',
-  publicBaseUrl: process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`,
+  publicBaseUrl:
+    pickBestPublicBase(
+      playgroundSettings.get().publicBaseUrl,
+      process.env.PUBLIC_BASE_URL,
+      `http://localhost:${PORT}`,
+    ) || `http://localhost:${PORT}`,
+}
+
+/**
+ * Persist a known public host so webhook/OAuth URLs stay correct after restart
+ * even when reverse proxies strip Origin / custom headers.
+ * @param {string} origin
+ */
+function rememberPublicBase(origin) {
+  const next = normalizeOrigin(origin)
+  if (!next || isLocalOrigin(next)) return false
+  let changed = false
+  if (shouldAdoptPublicBase(config.publicBaseUrl, next)) {
+    config.publicBaseUrl = next
+    changed = true
+  }
+  const saved = playgroundSettings.get().publicBaseUrl || ''
+  if (shouldAdoptPublicBase(saved, next)) {
+    playgroundSettings.update({ publicBaseUrl: next })
+    changed = true
+  }
+  return changed
 }
 
 /** @type {StoredEvent[]} */
@@ -479,10 +507,13 @@ app.use(express.urlencoded({ extended: true }))
 /** Auto-detect hosted origin (browser / tunnel) for callback + OAuth URLs. */
 app.use((req, res, next) => {
   const detected = detectPublicBaseFromRequest(req)
-  if (detected && shouldAdoptPublicBase(config.publicBaseUrl, detected)) {
-    config.publicBaseUrl = detected
-  }
-  const publicBaseUrl = detected || config.publicBaseUrl.replace(/\/$/, '')
+  if (detected) rememberPublicBase(detected)
+  const publicBaseUrl =
+    pickBestPublicBase(
+      detected,
+      playgroundSettings.get().publicBaseUrl,
+      config.publicBaseUrl,
+    ) || config.publicBaseUrl.replace(/\/$/, '')
   req.publicBaseUrl = publicBaseUrl
   publicBaseContext.run({ publicBaseUrl }, next)
 })
@@ -570,10 +601,20 @@ function broadcastSse(data) {
   }
 }
 
+function resolveLabPublicBase() {
+  return (
+    pickBestPublicBase(
+      getRequestPublicBaseUrl(''),
+      playgroundSettings.get().publicBaseUrl,
+      config.publicBaseUrl,
+    ) || config.publicBaseUrl.replace(/\/$/, '')
+  )
+}
+
 const instagramApi = registerInstagramRoutes(app, {
   pushEvent,
   broadcastSse,
-  getPublicBaseUrl: () => getRequestPublicBaseUrl(config.publicBaseUrl),
+  getPublicBaseUrl: () => resolveLabPublicBase(),
   getMetaApp: () => playgroundSettings.getMetaApp(),
   saveMetaApp: (patch) => playgroundSettings.applyMetaAppPatch(patch),
   dataDir: DATA_DIR,
@@ -585,6 +626,8 @@ app.get('/api/playground/settings', (_req, res) => {
 
 app.post('/api/playground/settings', (req, res) => {
   playgroundSettings.update(req.body || {})
+  const savedBase = playgroundSettings.get().publicBaseUrl
+  if (savedBase) rememberPublicBase(savedBase)
   // Keep Instagram login URLs in sync with saved Meta App fields
   const meta = playgroundSettings.getMetaApp()
   instagramApi.safeConfig()
@@ -595,19 +638,65 @@ app.post('/api/playground/settings', (req, res) => {
       source: 'playground_settings',
       metaAppId: meta.appId || null,
       hasMetaAppSecret: Boolean(meta.appSecret),
+      publicBaseUrl: playgroundSettings.get().publicBaseUrl || null,
       customKeys: Object.keys(playgroundSettings.get().custom),
     },
   })
   res.json({
     ok: true,
     settings: playgroundSettings.safe(),
+    config: safeConfig(),
     instagram: instagramApi.safeConfig(),
+  })
+})
+
+/** Browser tells the server its real public site domain (fixes localhost behind reverse proxies). */
+app.post('/api/lab/public-base', (req, res) => {
+  const body = req.body || {}
+  const fromBody = normalizeOrigin(typeof body.publicBaseUrl === 'string' ? body.publicBaseUrl : '')
+  const fromHeader = detectPublicBaseFromRequest(req)
+  const next = pickBestPublicBase(fromBody, fromHeader)
+  if (!next) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Provide a valid publicBaseUrl (https://your-domain.com)',
+    })
+  }
+  if (isLocalOrigin(next) && !body.allowLocal) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Refusing to lock URLs to localhost. Open the lab on your public HTTPS domain first.',
+      publicBaseUrl: resolveLabPublicBase(),
+    })
+  }
+  rememberPublicBase(next)
+  if (!isLocalOrigin(next)) {
+    playgroundSettings.update({ publicBaseUrl: next })
+    config.publicBaseUrl = next
+  } else if (body.allowLocal) {
+    config.publicBaseUrl = next
+    playgroundSettings.update({ publicBaseUrl: next })
+  }
+  res.json({
+    ok: true,
+    publicBaseUrl: resolveLabPublicBase(),
+    config: safeConfig(),
+    settings: playgroundSettings.safe(),
   })
 })
 
 function safeConfig() {
   const configured = Boolean(config.accessToken && config.phoneNumberId)
-  const base = getRequestPublicBaseUrl(config.publicBaseUrl)
+  const base = resolveLabPublicBase()
+  const requestBase = getRequestPublicBaseUrl('')
+  const savedBase = playgroundSettings.get().publicBaseUrl || ''
+  const source = !isLocalOrigin(base)
+    ? !isLocalOrigin(requestBase)
+      ? 'hosted_origin'
+      : savedBase && !isLocalOrigin(savedBase)
+        ? 'playground_saved'
+        : 'hosted_origin'
+    : 'local_fallback'
   return {
     apiVersion: config.apiVersion,
     phoneNumberId: config.phoneNumberId || null,
@@ -615,7 +704,7 @@ function safeConfig() {
     testRecipient: config.testRecipient || null,
     verifyToken: config.verifyToken,
     publicBaseUrl: base,
-    publicBaseUrlSource: 'hosted_origin',
+    publicBaseUrlSource: source,
     callbackUrl: `${base}/webhooks/whatsapp`,
     instagramCallbackUrl: `${base}/webhooks/instagram`,
     instagram: instagramApi.safeConfig(),
@@ -2479,7 +2568,18 @@ app.post('/api/auto-reply', (req, res) => {
     },
   })
 
-  res.json({ ok: true, config: safeConfig() })
+  try {
+    return res.json({ ok: true, config: safeConfig() })
+  } catch (err) {
+    console.error(
+      '[auto-reply] safeConfig failed after save',
+      err instanceof Error ? err.message : err,
+    )
+    return res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to build config after save',
+    })
+  }
 })
 
 app.post('/api/auto-reply/test', async (req, res) => {

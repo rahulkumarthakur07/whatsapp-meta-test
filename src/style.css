@@ -490,6 +490,15 @@ a.btn[aria-disabled='true'] {
   align-items: center;
 }
 
+.hosted-origin-panel.warn-local {
+  border-color: color-mix(in srgb, var(--warn, #d97706) 55%, transparent);
+  background: color-mix(in srgb, var(--warn, #d97706) 12%, transparent);
+}
+
+.instagram-setup .meta-section h2 {
+  font-size: 1.05rem;
+}
+
 .meta-dashboard .meta-section h2 {
   margin: 0 0 0.35rem;
 }
