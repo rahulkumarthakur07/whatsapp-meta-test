@@ -11,6 +11,8 @@ import {
   claimsBookingConfirmed,
   geminiReplyWithTools,
   groqReplyWithTools,
+  INWORLD_CHAT_DEFAULT_MODEL,
+  inworldReplyWithTools,
   isBookingIntent,
   isRateLimitError,
   looksLikeEmailAndName,
@@ -20,6 +22,14 @@ import {
   usedBookingApis,
   verifyOtpSucceeded,
 } from './aiReplyEngine.js'
+import { maskInworldKey, normalizeInworldApiKey } from './inworldAuth.js'
+import {
+  INWORLD_TTS_DEFAULT_MODEL,
+  INWORLD_TTS_DEFAULT_VOICE,
+  INWORLD_TTS_VOICES,
+  synthesizeSpeechWithInworld,
+} from './inworldTts.js'
+import { INWORLD_STT_MODEL, transcribeAudioWithInworld } from './inworldStt.js'
 import { DEFAULT_SLOTANI_KNOWLEDGE } from './slotaniKnowledge.js'
 import { getWizard, publicWizardView, runWithBookingPhone, wizardIsActive } from './guestBookingWizard.js'
 import {
@@ -168,13 +178,31 @@ let groqModel = process.env.GROQ_MODEL || 'openai/gpt-oss-20b'
 let geminiApiKey = process.env.GEMINI_API_KEY || ''
 /** @type {string} */
 let geminiModel = process.env.GEMINI_MODEL || 'gemini-3.8-flash'
-/** @type {'groq' | 'gemini' | 'ollama'} */
+/** @type {string} */
+let inworldApiKey = normalizeInworldApiKey(process.env.INWORLD_API_KEY || '')
+/** @type {string} */
+let inworldModel =
+  String(process.env.INWORLD_MODEL || INWORLD_CHAT_DEFAULT_MODEL).trim() ||
+  INWORLD_CHAT_DEFAULT_MODEL
+/** @type {string} */
+let inworldVoiceId =
+  String(process.env.INWORLD_TTS_VOICE || INWORLD_TTS_DEFAULT_VOICE).trim() ||
+  INWORLD_TTS_DEFAULT_VOICE
+/** @type {string} */
+let inworldTtsModel =
+  String(process.env.INWORLD_TTS_MODEL || INWORLD_TTS_DEFAULT_MODEL).trim() ||
+  INWORLD_TTS_DEFAULT_MODEL
+/** @type {'groq' | 'gemini' | 'ollama' | 'inworld'} */
 let aiProvider =
   process.env.AI_PROVIDER === 'gemini'
     ? 'gemini'
     : process.env.AI_PROVIDER === 'ollama'
       ? 'ollama'
-      : 'groq'
+      : process.env.AI_PROVIDER === 'inworld'
+        ? 'inworld'
+        : 'groq'
+/** @type {'groq' | 'inworld'} */
+let sttProvider = normalizeSttProvider(process.env.STT_PROVIDER || 'groq')
 /** @type {string} */
 let ollamaBaseUrl = String(process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(
   /\/$/,
@@ -196,8 +224,9 @@ let ttsModel = String(process.env.GROQ_TTS_MODEL || GROQ_TTS_DEFAULT_MODEL).trim
  * Which engine to use for WhatsApp voice replies.
  * - local: Piper (gTTS only if Piper skips Devanagari / fails)
  * - groq: Groq Orpheus (gTTS fallback)
+ * - inworld: Inworld TTS (MP3 → OGG)
  * - auto: Piper → Orpheus → gTTS
- * @type {'auto' | 'local' | 'groq'}
+ * @type {'auto' | 'local' | 'groq' | 'inworld'}
  */
 let ttsProvider = normalizeTtsProvider(process.env.TTS_PROVIDER || 'auto')
 /** @type {string | null} */
@@ -220,7 +249,19 @@ function normalizeTtsProvider(value) {
   const raw = String(value || 'auto').trim().toLowerCase()
   if (raw === 'local' || raw === 'piper') return 'local'
   if (raw === 'groq' || raw === 'orpheus') return 'groq'
+  if (raw === 'inworld') return 'inworld'
   return 'auto'
+}
+
+function normalizeSttProvider(value) {
+  const raw = String(value || 'groq').trim().toLowerCase()
+  if (raw === 'inworld') return 'inworld'
+  return 'groq'
+}
+
+function normalizeInworldVoice(value) {
+  const voice = String(value || INWORLD_TTS_DEFAULT_VOICE).trim()
+  return voice || INWORLD_TTS_DEFAULT_VOICE
 }
 
 function loadKnowledgeDocument() {
@@ -269,10 +310,14 @@ function persistAutoReplySettings() {
           geminiModel,
           ollamaBaseUrl,
           ollamaModel,
+          inworldModel,
+          inworldVoiceId,
+          inworldTtsModel,
           responseMode,
           ttsProvider,
           ttsVoice,
           ttsModel,
+          sttProvider,
         },
         null,
         2,
@@ -292,7 +337,12 @@ if (!fs.existsSync(KNOWLEDGE_FILE)) {
 {
   const saved = loadAutoReplySettings()
   if (saved) {
-    if (saved.aiProvider === 'groq' || saved.aiProvider === 'gemini' || saved.aiProvider === 'ollama') {
+    if (
+      saved.aiProvider === 'groq' ||
+      saved.aiProvider === 'gemini' ||
+      saved.aiProvider === 'ollama' ||
+      saved.aiProvider === 'inworld'
+    ) {
       aiProvider = saved.aiProvider
     }
     if (typeof saved.ollamaBaseUrl === 'string' && saved.ollamaBaseUrl.trim()) {
@@ -300,6 +350,15 @@ if (!fs.existsSync(KNOWLEDGE_FILE)) {
     }
     if (typeof saved.ollamaModel === 'string' && saved.ollamaModel.trim()) {
       ollamaModel = saved.ollamaModel.trim()
+    }
+    if (typeof saved.inworldModel === 'string' && saved.inworldModel.trim()) {
+      inworldModel = saved.inworldModel.trim()
+    }
+    if (typeof saved.inworldVoiceId === 'string' && saved.inworldVoiceId.trim()) {
+      inworldVoiceId = normalizeInworldVoice(saved.inworldVoiceId)
+    }
+    if (typeof saved.inworldTtsModel === 'string' && saved.inworldTtsModel.trim()) {
+      inworldTtsModel = saved.inworldTtsModel.trim()
     }
     if (typeof saved.autoReplyEnabled === 'boolean') {
       autoReplyEnabled = saved.autoReplyEnabled
@@ -321,6 +380,9 @@ if (!fs.existsSync(KNOWLEDGE_FILE)) {
     }
     if (typeof saved.ttsModel === 'string' && saved.ttsModel.trim()) {
       ttsModel = saved.ttsModel.trim()
+    }
+    if (typeof saved.sttProvider === 'string') {
+      sttProvider = normalizeSttProvider(saved.sttProvider)
     }
   }
 }
@@ -434,6 +496,12 @@ function clearChatHistory(phone) {
 function providerHasKey() {
   if (aiProvider === 'gemini') return Boolean(geminiApiKey)
   if (aiProvider === 'ollama') return Boolean(ollamaModel && ollamaBaseUrl)
+  if (aiProvider === 'inworld') return Boolean(inworldApiKey)
+  return Boolean(groqApiKey)
+}
+
+function sttReady() {
+  if (sttProvider === 'inworld') return Boolean(inworldApiKey)
   return Boolean(groqApiKey)
 }
 
@@ -730,18 +798,25 @@ function safeConfig() {
     groqApiKeyMasked: maskToken(groqApiKey),
     groqModel,
     groqWhisperModel: process.env.GROQ_WHISPER_MODEL || GROQ_WHISPER_DEFAULT_MODEL,
-    voiceTranscriptionReady: Boolean(groqApiKey),
+    sttProvider,
+    inworldSttModel: process.env.INWORLD_STT_MODEL || INWORLD_STT_MODEL,
+    voiceTranscriptionReady: sttReady(),
     ttsModel,
     ttsProvider,
     ttsVoice,
     ttsVoices: GROQ_TTS_VOICES,
+    inworldVoiceId,
+    inworldTtsModel,
+    inworldTtsVoices: INWORLD_TTS_VOICES,
     responseMode,
     voiceReplyReady:
       ttsProvider === 'local'
         ? piperAvailable()
         : ttsProvider === 'groq'
           ? Boolean(groqApiKey)
-          : Boolean(groqApiKey || piperAvailable()),
+          : ttsProvider === 'inworld'
+            ? Boolean(inworldApiKey)
+            : Boolean(groqApiKey || inworldApiKey || piperAvailable()),
     piperReady: piperAvailable(),
     lastTtsError,
     lastTtsErrorAt,
@@ -753,6 +828,9 @@ function safeConfig() {
     hasGeminiApiKey: Boolean(geminiApiKey),
     geminiApiKeyMasked: maskToken(geminiApiKey),
     geminiModel,
+    hasInworldApiKey: Boolean(inworldApiKey),
+    inworldApiKeyMasked: maskInworldKey(inworldApiKey),
+    inworldModel,
     aiProvider,
     ollamaBaseUrl,
     ollamaModel,
@@ -966,6 +1044,17 @@ async function generateAiReply(phone, opts = {}) {
       })
     }
 
+    async function replyWithInworld() {
+      return inworldReplyWithTools({
+        history,
+        systemPrompt,
+        inworldApiKey,
+        inworldModel,
+        bookingActive: bookingTurn || bookingActive,
+        maxToolRounds: bookingRounds,
+      })
+    }
+
     async function replyWithToolCapableAi(reason) {
       const why = String(reason || '')
       // Prefer Groq first for booking (Gemini free-tier daily quota often exhausted).
@@ -1117,8 +1206,61 @@ async function generateAiReply(phone, opts = {}) {
         if (geminiApiKey) return replyWithToolCapableAi('groq-failed-booking')
         return groqResult
       }
+      if (aiProvider === 'inworld') {
+        const inworldResult = await replyWithInworld()
+        if (
+          inworldResult.toolsUnsupported ||
+          inworldResult.needsToolCapableProvider ||
+          !usedBookingApis(inworldResult.toolCalls)
+        ) {
+          const cloud = await replyWithToolCapableAi(
+            inworldResult.toolsUnsupported
+              ? 'inworld-tools-unsupported'
+              : 'inworld-skipped-booking-apis',
+          )
+          if (cloud.ok) return cloud
+          if (inworldResult.ok && usedBookingApis(inworldResult.toolCalls)) {
+            return guardFakeBooking(inworldResult)
+          }
+          return cloud.ok === false && inworldResult.ok
+            ? guardFakeBooking(inworldResult)
+            : cloud
+        }
+        if (inworldResult.ok) return guardFakeBooking(inworldResult)
+        if (groqApiKey || geminiApiKey) return replyWithToolCapableAi('inworld-failed-booking')
+        return inworldResult
+      }
       // ollama with tool-capable model (qwen3:4b): run local tools first.
       // If local fails / skips APIs, fall back to Groq/Gemini when quota remains.
+    }
+
+    if (aiProvider === 'inworld') {
+      const inworldResult = await replyWithInworld()
+      if (inworldResult.ok) return guardFakeBooking(inworldResult)
+      if (groqApiKey) {
+        console.warn('[auto-reply] Inworld failed; trying Groq', inworldResult.error)
+        const groqResult = await replyWithGroq()
+        if (groqResult.ok) {
+          return guardFakeBooking({
+            ...groqResult,
+            fallbackFrom: 'inworld',
+            note: `Answered with Groq because Inworld failed: ${inworldResult.error || 'failed'}`,
+            toolCalls: [...(inworldResult.toolCalls || []), ...(groqResult.toolCalls || [])],
+          })
+        }
+      }
+      if (geminiApiKey) {
+        const geminiResult = await replyWithGemini()
+        if (geminiResult.ok) {
+          return guardFakeBooking({
+            ...geminiResult,
+            fallbackFrom: 'inworld',
+            note: `Answered with Gemini because Inworld failed: ${inworldResult.error || 'failed'}`,
+            toolCalls: [...(inworldResult.toolCalls || []), ...(geminiResult.toolCalls || [])],
+          })
+        }
+      }
+      return inworldResult
     }
 
     if (aiProvider === 'ollama') {
@@ -1204,20 +1346,61 @@ function publishAiActivity(partial) {
 }
 
 /**
+ * When Meta is not connected, still show the reply in lab Chat over SSE.
+ * @param {string} recipient
+ * @param {string} body
+ * @param {string} source
+ * @param {{ skipHistory?: boolean, messageType?: string, audioClipId?: string | null, ttsMeta?: Record<string, unknown> | null }} [options]
+ */
+function pushLabLocalOutgoing(recipient, body, source, options = {}) {
+  messagesSent += 1
+  if (!options.skipHistory) {
+    appendChatHistory(recipient, 'assistant', body)
+  }
+  const messageId = `lab_local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  const messageType = options.messageType || 'text'
+  pushEvent({
+    type: 'outgoing_message',
+    sender: config.phoneNumberId || 'lab_local',
+    recipient,
+    messageId,
+    messageText: body,
+    messageType,
+    direction: 'outgoing',
+    status: 'lab_local',
+    audioClipId: options.audioClipId || null,
+    payload: {
+      source,
+      labLocal: true,
+      note: 'WhatsApp Cloud API not configured - shown in lab Chat only (not sent to Meta)',
+      ...(options.ttsMeta ? { tts: options.ttsMeta } : {}),
+      ...(options.audioClipId ? { audioClipId: options.audioClipId } : {}),
+    },
+  })
+  return { ok: true, messageId, labLocal: true }
+}
+
+/**
  * @param {string} to
  * @param {string} text
  * @param {string} [source]
- * @param {{ skipHistory?: boolean }} [options]
+ * @param {{ skipHistory?: boolean, labLocalFallback?: boolean }} [options]
  */
 async function sendWhatsAppText(to, text, source = 'api', options = {}) {
-  if (!config.accessToken || !config.phoneNumberId) {
-    return { ok: false, error: 'WhatsApp is not configured' }
-  }
-
   const recipient = String(to || '').replace(/\D/g, '')
   const body = String(text || '').trim()
   if (!recipient) return { ok: false, error: 'Recipient required' }
   if (!body) return { ok: false, error: 'Message text required' }
+
+  if (!config.accessToken || !config.phoneNumberId) {
+    if (options.labLocalFallback) {
+      return pushLabLocalOutgoing(recipient, body, source, {
+        skipHistory: options.skipHistory,
+        messageType: 'text',
+      })
+    }
+    return { ok: false, error: 'WhatsApp is not configured' }
+  }
 
   const payload = {
     messaging_product: 'whatsapp',
@@ -1272,17 +1455,32 @@ async function sendWhatsAppText(to, text, source = 'api', options = {}) {
  * @param {Buffer} audioBuffer
  * @param {string} mimeType
  * @param {string} [source]
- * @param {{ textForDisplay?: string, ttsMeta?: Record<string, unknown>, skipHistory?: boolean }} [options]
+ * @param {{ textForDisplay?: string, ttsMeta?: Record<string, unknown>, skipHistory?: boolean, labLocalFallback?: boolean }} [options]
  */
 async function sendWhatsAppAudio(to, audioBuffer, mimeType, source = 'api', options = {}) {
-  if (!config.accessToken || !config.phoneNumberId) {
-    return { ok: false, error: 'WhatsApp is not configured', code: 'NOT_CONFIGURED' }
-  }
-
   const recipient = String(to || '').replace(/\D/g, '')
   if (!recipient) return { ok: false, error: 'Recipient required', code: 'INVALID_RECIPIENT' }
   if (!Buffer.isBuffer(audioBuffer) || audioBuffer.byteLength === 0) {
     return { ok: false, error: 'Audio buffer empty', code: 'EMPTY_AUDIO' }
+  }
+
+  if (!config.accessToken || !config.phoneNumberId) {
+    if (options.labLocalFallback) {
+      const displayText = String(options.textForDisplay || '').trim() || '[voice reply]'
+      const audioClipId = storeChatAudioClip(
+        audioBuffer,
+        mimeType || 'audio/ogg',
+        'outgoing_tts_lab',
+      )
+      const local = pushLabLocalOutgoing(recipient, displayText, source, {
+        skipHistory: options.skipHistory,
+        messageType: 'audio',
+        audioClipId,
+        ttsMeta: options.ttsMeta || { status: 'completed', provider: 'lab_local' },
+      })
+      return { ...local, mediaId: null, audioClipId, code: 'LAB_LOCAL' }
+    }
+    return { ok: false, error: 'WhatsApp is not configured', code: 'NOT_CONFIGURED' }
   }
 
   const upload = await uploadWhatsAppMedia({
@@ -1380,9 +1578,9 @@ async function sendWhatsAppAudio(to, audioBuffer, mimeType, source = 'api', opti
 
 /**
  * Build OGG/MP3 for WhatsApp from AI text.
- * Engine order depends on `ttsProvider`: local | groq | auto.
+ * Engine order depends on `ttsProvider`: local | groq | inworld | auto.
  * @param {string} text
- * @param {{ provider?: 'auto' | 'local' | 'groq' }} [opts]
+ * @param {{ provider?: 'auto' | 'local' | 'groq' | 'inworld' }} [opts]
  */
 async function synthesizeReplyAudio(text, opts = {}) {
   const spoken = prepareTextForSpeech(text)
@@ -1466,11 +1664,52 @@ async function synthesizeReplyAudio(text, opts = {}) {
     return null
   }
 
+  async function tryInworld() {
+    if (!inworldApiKey) {
+      errors.push('inworld: INWORLD_API_KEY missing')
+      return null
+    }
+    try {
+      const speech = await synthesizeSpeechWithInworld({
+        text: spoken,
+        apiKey: inworldApiKey,
+        voiceId: inworldVoiceId,
+        modelId: inworldTtsModel,
+      })
+      if (speech.ok) {
+        return {
+          ok: true,
+          buffer: speech.buffer,
+          mimeType: speech.mimeType,
+          filename: speech.filename || 'reply.ogg',
+          provider: 'inworld',
+          ttsMeta: {
+            status: 'completed',
+            model: speech.model,
+            voice: speech.voice,
+            chunks: speech.chunks,
+            durationMs: speech.durationMs,
+            provider: 'inworld',
+            requestedProvider: preferred,
+            convertWarning: speech.convertWarning || null,
+          },
+        }
+      }
+      errors.push(`inworld: ${speech.error || 'failed'}`)
+    } catch (err) {
+      errors.push(`inworld: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    return null
+  }
+
   if (preferred === 'local') {
     const local = await tryPiper()
     if (local) return local
   } else if (preferred === 'groq') {
     const remote = await tryOrpheus()
+    if (remote) return remote
+  } else if (preferred === 'inworld') {
+    const remote = await tryInworld()
     if (remote) return remote
   } else {
     if (tryLocal) {
@@ -1549,8 +1788,14 @@ async function deliverAiReply(to, text, source = 'api') {
   const wantText = mode === 'text' || mode === 'both'
   const wantVoice = mode === 'voice' || mode === 'both'
 
+  // Lab fallback: when Meta is not connected, still push replies into Chat via SSE.
+  const labLocalFallback = !config.accessToken || !config.phoneNumberId
+
   if (wantText) {
-    const sent = await sendWhatsAppText(recipient, body, source, { skipHistory: true })
+    const sent = await sendWhatsAppText(recipient, body, source, {
+      skipHistory: true,
+      labLocalFallback,
+    })
     if (sent.ok) {
       outcome.textSent = true
       outcome.textMessageId = sent.messageId || null
@@ -1579,6 +1824,7 @@ async function deliverAiReply(to, text, source = 'api') {
             textForDisplay: body,
             skipHistory: true,
             ttsMeta: audio.ttsMeta || null,
+            labLocalFallback,
           },
         )
         audio.buffer = Buffer.alloc(0)
@@ -1634,6 +1880,7 @@ async function deliverAiReply(to, text, source = 'api') {
       })
       const noticeSent = await sendWhatsAppText(recipient, notice, `${source}_voice_failed_notice`, {
         skipHistory: true,
+        labLocalFallback,
       })
       return {
         ok: false,
@@ -1964,10 +2211,12 @@ async function handleIncomingVoiceMessage(message, ctx = {}) {
     await sendWhatsAppText(from, VOICE_FALLBACK_REPLY, 'voice_transcription_fallback')
   }
 
-  if (!groqApiKey) {
+  if (!sttReady()) {
     await failTranscription(
-      'GROQ_API_KEY is not configured for voice transcription',
-      'GROQ_NOT_CONFIGURED',
+      sttProvider === 'inworld'
+        ? 'INWORLD_API_KEY is not configured for voice transcription'
+        : 'GROQ_API_KEY is not configured for voice transcription',
+      sttProvider === 'inworld' ? 'INWORLD_NOT_CONFIGURED' : 'GROQ_NOT_CONFIGURED',
     )
     return
   }
@@ -2011,14 +2260,26 @@ async function handleIncomingVoiceMessage(message, ctx = {}) {
     const playMime = downloaded.mimeType || mimeType
     const audioClipId = storeChatAudioClip(downloaded.buffer, playMime, 'incoming_voice')
 
-    pipeline.set('transcribe', 'running', 'Whisper STT')
-    const transcribed = await transcribeAudioWithGroq({
-      buffer: downloaded.buffer,
-      mimeType: playMime,
-      filename: `whatsapp-voice.${String(playMime).includes('ogg') ? 'ogg' : 'audio'}`,
-      groqApiKey,
-      model: process.env.GROQ_WHISPER_MODEL || GROQ_WHISPER_DEFAULT_MODEL,
-    })
+    pipeline.set(
+      'transcribe',
+      'running',
+      sttProvider === 'inworld' ? 'Inworld STT' : 'Whisper STT',
+    )
+    const transcribed =
+      sttProvider === 'inworld'
+        ? await transcribeAudioWithInworld({
+            buffer: downloaded.buffer,
+            mimeType: playMime,
+            apiKey: inworldApiKey,
+            model: process.env.INWORLD_STT_MODEL || INWORLD_STT_MODEL,
+          })
+        : await transcribeAudioWithGroq({
+            buffer: downloaded.buffer,
+            mimeType: playMime,
+            filename: `whatsapp-voice.${String(playMime).includes('ogg') ? 'ogg' : 'audio'}`,
+            groqApiKey,
+            model: process.env.GROQ_WHISPER_MODEL || GROQ_WHISPER_DEFAULT_MODEL,
+          })
     // Drop download buffer after clip store + transcription (clip keeps its own copy)
     downloaded.buffer = Buffer.alloc(0)
 
@@ -2393,6 +2654,75 @@ app.post('/api/whatsapp/test-connection', async (_req, res) => {
   }
 })
 
+/**
+ * Lab-only: pretend a customer texted the business number.
+ * Feeds Chat + auto-reply without Meta. Real phones still need Connect + webhook.
+ */
+app.post('/api/whatsapp/simulate-inbound', (req, res) => {
+  const body = req.body || {}
+  const from =
+    String(body.from || body.phone || config.testRecipient || '9779800000001').replace(/\D/g, '') ||
+    '9779800000001'
+  const text = String(body.text || 'Hello from lab simulate-inbound').trim() || 'Hello from lab simulate-inbound'
+  const messageId = `wamid.lab_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  const businessPhone =
+    (typeof connectedPhone?.display_phone_number === 'string' && connectedPhone.display_phone_number) ||
+    config.phoneNumberId ||
+    'lab_business'
+
+  const payload = {
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: config.businessAccountId || 'LAB_WABA',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              metadata: {
+                display_phone_number: String(businessPhone),
+                phone_number_id: config.phoneNumberId || 'lab_phone',
+              },
+              contacts: [{ profile: { name: 'Lab Tester' }, wa_id: from }],
+              messages: [
+                {
+                  from,
+                  id: messageId,
+                  timestamp: String(Math.floor(Date.now() / 1000)),
+                  type: 'text',
+                  text: { body: text },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  }
+
+  webhookPostsReceived += 1
+  pushEvent({
+    type: 'raw_webhook',
+    messageText: 'WhatsApp simulate-inbound (lab)',
+    payload: { channel: 'whatsapp', source: 'simulate_inbound', from, text, messageId },
+  })
+  parseWebhookPayload(payload)
+
+  return res.json({
+    ok: true,
+    simulated: true,
+    from,
+    text,
+    messageId,
+    autoReplyEnabled,
+    whatsappConfigured: Boolean(config.accessToken && config.phoneNumberId),
+    note: config.accessToken && config.phoneNumberId
+      ? 'Simulated inbound. Auto-reply will try live Meta send if enabled.'
+      : 'Simulated inbound. Meta is not connected - AI replies appear in lab Chat only (lab_local).',
+  })
+})
+
 app.post('/api/whatsapp/send', async (req, res) => {
   const { to, text, type = 'text' } = req.body || {}
 
@@ -2508,7 +2838,12 @@ app.post('/api/auto-reply', (req, res) => {
   if (typeof body.autoReplyEnabled === 'boolean') {
     autoReplyEnabled = body.autoReplyEnabled
   }
-  if (body.aiProvider === 'groq' || body.aiProvider === 'gemini' || body.aiProvider === 'ollama') {
+  if (
+    body.aiProvider === 'groq' ||
+    body.aiProvider === 'gemini' ||
+    body.aiProvider === 'ollama' ||
+    body.aiProvider === 'inworld'
+  ) {
     aiProvider = body.aiProvider
   }
   if (typeof body.ollamaBaseUrl === 'string' && body.ollamaBaseUrl.trim()) {
@@ -2516,6 +2851,15 @@ app.post('/api/auto-reply', (req, res) => {
   }
   if (typeof body.ollamaModel === 'string' && body.ollamaModel.trim()) {
     ollamaModel = body.ollamaModel.trim()
+  }
+  if (typeof body.inworldModel === 'string' && body.inworldModel.trim()) {
+    inworldModel = body.inworldModel.trim()
+  }
+  if (typeof body.inworldVoiceId === 'string' && body.inworldVoiceId.trim()) {
+    inworldVoiceId = normalizeInworldVoice(body.inworldVoiceId)
+  }
+  if (typeof body.inworldTtsModel === 'string' && body.inworldTtsModel.trim()) {
+    inworldTtsModel = body.inworldTtsModel.trim()
   }
   if (typeof body.groqModel === 'string' && body.groqModel.trim()) {
     groqModel = body.groqModel.trim()
@@ -2535,11 +2879,20 @@ app.post('/api/auto-reply', (req, res) => {
       geminiApiKey = next
     }
   }
+  if (typeof body.inworldApiKey === 'string') {
+    const next = normalizeInworldApiKey(body.inworldApiKey)
+    if (next && !next.includes('•')) {
+      inworldApiKey = next
+    }
+  }
   if (typeof body.responseMode === 'string') {
     responseMode = normalizeResponseMode(body.responseMode)
   }
   if (typeof body.ttsProvider === 'string') {
     ttsProvider = normalizeTtsProvider(body.ttsProvider)
+  }
+  if (typeof body.sttProvider === 'string') {
+    sttProvider = normalizeSttProvider(body.sttProvider)
   }
   if (typeof body.ttsVoice === 'string') {
     ttsVoice = normalizeTtsVoice(body.ttsVoice)
@@ -2715,11 +3068,19 @@ app.post('/api/auto-reply/test', async (req, res) => {
 
 app.post('/api/auto-reply/test-tts', async (req, res) => {
   const text = String(req.body?.text || 'Hello from Slotani. This is a voice reply test.').trim()
-  const voice = normalizeTtsVoice(req.body?.voice || ttsVoice)
   const provider = normalizeTtsProvider(req.body?.provider || ttsProvider)
   const termsUrl = 'https://console.groq.com/playground?model=canopylabs%2Forpheus-v1-english'
   const prevVoice = ttsVoice
-  ttsVoice = voice
+  const prevInworldVoice = inworldVoiceId
+  if (provider === 'inworld') {
+    if (typeof req.body?.voice === 'string' && req.body.voice.trim()) {
+      inworldVoiceId = normalizeInworldVoice(req.body.voice)
+    } else if (typeof req.body?.inworldVoiceId === 'string' && req.body.inworldVoiceId.trim()) {
+      inworldVoiceId = normalizeInworldVoice(req.body.inworldVoiceId)
+    }
+  } else {
+    ttsVoice = normalizeTtsVoice(req.body?.voice || ttsVoice)
+  }
 
   try {
     const speech = await synthesizeReplyAudio(text, { provider })
@@ -2764,7 +3125,7 @@ app.post('/api/auto-reply/test-tts', async (req, res) => {
       audioClipId,
       provider: speech.provider,
       model: speech.ttsMeta?.model || null,
-      voice: speech.ttsMeta?.voice || voice,
+      voice: speech.ttsMeta?.voice || (provider === 'inworld' ? inworldVoiceId : ttsVoice),
       chunks: speech.ttsMeta?.chunks || 1,
       durationMs: speech.ttsMeta?.durationMs || null,
       note: `TTS test via ${speech.provider} - nothing was sent to WhatsApp`,
@@ -2780,6 +3141,7 @@ app.post('/api/auto-reply/test-tts', async (req, res) => {
     })
   } finally {
     ttsVoice = prevVoice
+    inworldVoiceId = prevInworldVoice
   }
 })
 

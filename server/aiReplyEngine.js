@@ -4,6 +4,7 @@ import {
   groqTools,
   sanitizeToolArgs,
 } from './slotaniPublicApi.js'
+import { inworldAuthHeaders, normalizeInworldApiKey } from './inworldAuth.js'
 
 /** Keep rounds low so free Groq RPM lasts longer (each round = 1 Groq request). */
 const MAX_TOOL_ROUNDS = 3
@@ -1260,5 +1261,278 @@ export async function geminiReplyWithTools(options) {
     provider: 'gemini',
     toolCalls: allTraces,
     note: 'Gemini loop ended; used fallback reply',
+  }
+}
+
+export const INWORLD_CHAT_DEFAULT_MODEL =
+  'deepinfra/meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo'
+export const INWORLD_CHAT_URL = String(
+  process.env.INWORLD_CHAT_URL || 'https://api.inworld.ai/v1/chat/completions',
+).trim()
+
+async function inworldFetchJson(url, init) {
+  const response = await fetch(url, init)
+  const text = await response.text()
+  let body = null
+  try {
+    body = text ? JSON.parse(text) : null
+  } catch {
+    body = { raw: text }
+  }
+  if (!response.ok) {
+    return {
+      ok: false,
+      status: response.status,
+      body,
+      error: body?.error?.message || body?.message || `Inworld HTTP ${response.status}`,
+      rateLimited: isRateLimitError(response.status, body?.error?.message || ''),
+    }
+  }
+  return { ok: true, status: response.status, body, error: null, rateLimited: false }
+}
+
+/**
+ * OpenAI-compatible Inworld chat + Slotani tools (same loop as Groq).
+ * @param {object} options
+ * @param {Array<{role:string,content:string}>} options.history
+ * @param {string} options.systemPrompt
+ * @param {string} options.inworldApiKey
+ * @param {string} options.inworldModel
+ */
+export async function inworldReplyWithTools(options) {
+  const {
+    history,
+    systemPrompt,
+    inworldApiKey,
+    inworldModel,
+    bookingActive = false,
+    maxToolRounds,
+  } = options
+  const apiKey = normalizeInworldApiKey(inworldApiKey)
+  const model =
+    String(inworldModel || process.env.INWORLD_MODEL || INWORLD_CHAT_DEFAULT_MODEL).trim() ||
+    INWORLD_CHAT_DEFAULT_MODEL
+
+  if (!apiKey) return { ok: false, error: 'INWORLD_API_KEY is not configured', toolCalls: [] }
+  if (!systemPrompt.trim()) return { ok: false, error: 'Knowledge document is empty', toolCalls: [] }
+  if (!history.length) return { ok: false, error: 'No chat history for this number', toolCalls: [] }
+
+  const userText = lastUserText(history)
+  const bookingTurn =
+    bookingActive || isBookingIntent(userText) || looksLikeOtpCode(userText) || looksLikeEmailAndName(userText)
+  const rounds = Math.max(
+    2,
+    Number(maxToolRounds) || (bookingTurn ? MAX_BOOKING_TOOL_ROUNDS : MAX_TOOL_ROUNDS),
+  )
+  const casual = !bookingTurn && isCasualGreeting(userText)
+
+  /** @type {Array<Record<string, unknown>>} */
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    ...(bookingTurn
+      ? [
+          {
+            role: 'system',
+            content:
+              'BOOKING TURN: You MUST call Slotani tools before answering. Do not invent outlets, services, times, or confirmation. If the guest named an outlet/service/time, search and select via tools, then ask only for what is still missing (usually name + email, then OTP).',
+          },
+        ]
+      : []),
+    ...(casual
+      ? [
+          {
+            role: 'system',
+            content:
+              'The latest user message is a short greeting/slang only. Reply warmly in 1-2 short lines. Do not call tools. Do not continue an old outlet search unless they ask again.',
+          },
+        ]
+      : []),
+    ...history.map((item) => ({
+      role: item.role === 'assistant' ? 'assistant' : 'user',
+      content: item.content,
+    })),
+  ]
+
+  /** @type {Array<object>} */
+  const allTraces = []
+  let lastBody = null
+  let schemaRetryUsed = false
+  let textOnlyRetryUsed = false
+
+  for (let round = 0; round < rounds; round += 1) {
+    const disableTools = casual || round === rounds - 1 || textOnlyRetryUsed
+
+    const fetched = await inworldFetchJson(INWORLD_CHAT_URL, {
+      method: 'POST',
+      headers: inworldAuthHeaders(apiKey),
+      body: JSON.stringify({
+        model,
+        temperature: 0.2,
+        max_tokens: 500,
+        ...(disableTools
+          ? {}
+          : {
+              tools: groqTools({ bookingOnly: bookingTurn }),
+              tool_choice: 'auto',
+            }),
+        messages,
+      }),
+    })
+
+    lastBody = fetched.body
+
+    if (!fetched.ok) {
+      const errMsg = String(fetched.error || `Inworld HTTP ${fetched.status}`)
+      const schemaFail = /tool call validation failed|did not match schema|expected number/i.test(
+        errMsg,
+      )
+      const toolNoneConflict = /tool choice is none|model called a tool/i.test(errMsg)
+      const toolsUnsupported = /does not support tools|tool.?calling.?not.?supported|tools are not supported/i.test(
+        errMsg,
+      )
+
+      if (toolsUnsupported) {
+        return {
+          ok: false,
+          error: errMsg,
+          meta: fetched.body,
+          toolCalls: allTraces,
+          toolsUnsupported: true,
+          needsToolCapableProvider: bookingTurn,
+        }
+      }
+
+      if (schemaFail && !schemaRetryUsed && !disableTools) {
+        schemaRetryUsed = true
+        messages.push({
+          role: 'system',
+          content:
+            'Previous tool call was invalid. Retry tools without null values. Omit unknown optional fields (especially lat/lng). For "near me", use search_outlets with q=city/area only.',
+        })
+        round -= 1
+        continue
+      }
+
+      if (toolNoneConflict && !textOnlyRetryUsed) {
+        textOnlyRetryUsed = true
+        messages.push({
+          role: 'system',
+          content:
+            'Do NOT call tools now. Write the final short WhatsApp reply only, using any tool results already above. If results were empty, say so and ask for a city or business name.',
+        })
+        round -= 1
+        continue
+      }
+
+      if (toolNoneConflict && allTraces.length) {
+        return {
+          ok: true,
+          reply: fallbackReplyFromTools(allTraces),
+          meta: fetched.body,
+          provider: 'inworld',
+          toolCalls: allTraces,
+          note: 'Recovered after tool-choice conflict using tool results',
+        }
+      }
+
+      return {
+        ok: false,
+        error: errMsg,
+        meta: fetched.body,
+        toolCalls: allTraces,
+        rateLimited: Boolean(fetched.rateLimited),
+      }
+    }
+
+    const message = fetched.body?.choices?.[0]?.message
+    const toolCalls = Array.isArray(message?.tool_calls) ? message.tool_calls : []
+    if (toolCalls.length && !disableTools) {
+      messages.push(message)
+      const executed = await runSlotaniTools(
+        toolCalls.map((call) => ({
+          name: call.function?.name,
+          args: call.function?.arguments,
+        })),
+      )
+      allTraces.push(...executed.traces)
+      for (let i = 0; i < toolCalls.length; i += 1) {
+        messages.push({
+          role: 'tool',
+          tool_call_id: toolCalls[i].id,
+          content: JSON.stringify(executed.results[i]?.result || { ok: false, error: 'tool failed' }),
+        })
+      }
+      messages.push({
+        role: 'system',
+        content:
+          'Tool results are ready. Prefer a short final WhatsApp answer now. Only call another tool if critical data is still missing.',
+      })
+      continue
+    }
+
+    if (toolCalls.length && disableTools) {
+      if (!textOnlyRetryUsed) {
+        textOnlyRetryUsed = true
+        messages.push({
+          role: 'system',
+          content: 'Do NOT call tools. Reply with final WhatsApp text only.',
+        })
+        round -= 1
+        continue
+      }
+      return {
+        ok: true,
+        reply: fallbackReplyFromTools(allTraces),
+        meta: fetched.body,
+        provider: 'inworld',
+        toolCalls: allTraces,
+        note: 'Ignored extra tool calls and used fallback text',
+      }
+    }
+
+    const reply = String(message?.content || '').trim()
+    if (!reply) {
+      if (allTraces.length || casual) {
+        return {
+          ok: true,
+          reply: fallbackReplyFromTools(allTraces),
+          meta: fetched.body,
+          provider: 'inworld',
+          toolCalls: allTraces,
+          note: 'Empty model text; used fallback reply',
+        }
+      }
+      return {
+        ok: false,
+        error: 'Inworld returned an empty reply',
+        meta: fetched.body,
+        toolCalls: allTraces,
+      }
+    }
+    return {
+      ok: true,
+      reply: reply.slice(0, 3500),
+      meta: fetched.body,
+      provider: 'inworld',
+      toolCalls: allTraces,
+    }
+  }
+
+  if (allTraces.length || casual) {
+    return {
+      ok: true,
+      reply: fallbackReplyFromTools(allTraces),
+      meta: lastBody,
+      provider: 'inworld',
+      toolCalls: allTraces,
+      note: 'Tool loop ended; used fallback reply',
+    }
+  }
+
+  return {
+    ok: false,
+    error: 'Inworld tool loop exceeded max rounds without a final answer',
+    meta: lastBody,
+    toolCalls: allTraces,
   }
 }

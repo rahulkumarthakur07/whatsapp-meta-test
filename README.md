@@ -220,28 +220,45 @@ Write allowlist is only `slot-holds`, `bookings/guest`, and `bookings/guest/veri
 CF Access service tokens are required for QA (same as `frontend/.env`).
 Wizard state is stored per phone in `server/data/guest-booking-wizards.json`.
 
-Open sidebar **AI activity** for a live step-by-step timeline (% progress): receive → Whisper STT (voice) → AI reply → Slotani tools → TTS → WhatsApp send (`GET /api/ai-activity`, SSE `ai_activity`).
+Open sidebar **AI activity** for a live step-by-step timeline (% progress): receive → STT (voice) → AI reply → Slotani tools → TTS → WhatsApp send (`GET /api/ai-activity`, SSE `ai_activity`).
 
 Groq free-tier protection: requests are spaced (`GROQ_MIN_GAP_MS`), 429s are retried with backoff, then the lab falls back to Gemini when a Gemini key is configured.
 
 ### Local chat: Ollama (qwen3:4b)
 
-Auto-reply can use a local Ollama model for **chat + tools** while **Whisper STT** and **Orpheus TTS** stay on Groq:
+Auto-reply can use a local Ollama model for **chat + tools** while STT/TTS stay on Groq or Inworld (pick on Auto-reply):
 
 ```env
 AI_PROVIDER=ollama
 OLLAMA_BASE_URL=http://127.0.0.1:11434
 OLLAMA_MODEL=qwen3:4b
-GROQ_API_KEY=   # still used for Whisper STT; TTS prefers Piper then Orpheus/gTTS
+GROQ_API_KEY=   # Whisper STT when STT_PROVIDER=groq; Orpheus when TTS_PROVIDER=groq/auto
 ```
 
 Or pick **Ollama** on the Auto-reply page (`qwen3:4b` recommended - supports tools for booking). Keep Ollama running.
 
-### Voice messages (Whisper in + Orpheus TTS out)
+### Inworld (LLM + STT + TTS)
 
-**Incoming:** WhatsApp `type: "audio"` → Meta media download → Groq `whisper-large-v3` → same auto-reply pipeline as text.
+Same stack as `Experiments/chatgpt-chat`: one Base64 Portal credential for chat, speech-to-text, and text-to-speech.
 
-**Outgoing:** After the LLM reply, optional Groq Orpheus TTS (`canopylabs/orpheus-v1-english`) → WAV chunks (max 200 chars each) → ffmpeg OGG/Opus → WhatsApp media upload → `audio` message with `voice: true`.
+```env
+INWORLD_API_KEY=           # full Base64 credential from Inworld Portal
+AI_PROVIDER=inworld
+STT_PROVIDER=inworld
+TTS_PROVIDER=inworld
+INWORLD_MODEL=deepinfra/meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo
+INWORLD_TTS_VOICE=Ishita
+INWORLD_TTS_MODEL=inworld-tts-2
+INWORLD_STT_MODEL=inworld/inworld-stt-1
+```
+
+Or use the Auto-reply UI: pick **Inworld** for chat, **Inworld STT** for voice notes, **Inworld TTS** for replies. Booking turns that need Slotani tools fall back to Groq/Gemini when the Inworld model cannot call tools.
+
+### Voice messages (STT in + TTS out)
+
+**Incoming:** WhatsApp `type: "audio"` → Meta media download → STT (`STT_PROVIDER=groq` Whisper, or `inworld`) → same auto-reply pipeline as text.
+
+**Outgoing:** After the LLM reply, optional TTS → ffmpeg OGG/Opus → WhatsApp media upload → `audio` message with `voice: true`.
 
 ```env
 GROQ_API_KEY=
@@ -257,13 +274,13 @@ Reply mode (Auto-reply page, also `AUTO_REPLY_RESPONSE_MODE`):
 | Mode | Behavior |
 | --- | --- |
 | `text` | Text only (default) |
-| `voice` | Voice note only. Does **not** send the AI answer as text. Pick TTS engine in Auto-reply: **Local (Piper)**, **Groq (Orpheus)**, or **Auto** (`TTS_PROVIDER` / `ttsProvider`) |
+| `voice` | Voice note only. Does **not** send the AI answer as text. Pick TTS engine: **Local (Piper)**, **Groq (Orpheus)**, **Inworld**, or **Auto** |
 | `both` | Text + voice note |
 
 Local Piper (no apt needed) lives under `server/bin/piper/` with voice models in `voices/`. English: `en_US-lessac-medium`. Hindi onnx is downloaded but may crash on this Piper build; Devanagari replies use gTTS instead.
 
-- Requires `ffmpeg` on the server (WAV→OGG/Opus). Audio is never stored permanently.
-- First use of Orpheus **requires** accepting model terms in the Groq console (org admin): https://console.groq.com/playground?model=canopylabs%2Forpheus-v1-english — until then TTS fails and the lab sends **text fallback** (this looks like “voice mode not working”). Use Auto-reply → **Test TTS** to verify.
+- Requires `ffmpeg` on the server (WAV/MP3→OGG/Opus; Inworld STT also uses ffmpeg for LINEAR16). Audio is never stored permanently.
+- First use of Orpheus **requires** accepting model terms in the Groq console (org admin): https://console.groq.com/playground?model=canopylabs%2Forpheus-v1-english - until then TTS fails and the lab sends **text fallback** (this looks like “voice mode not working”). Use Auto-reply → **Test TTS** to verify, or switch TTS to Inworld / Piper.
 - Incoming transcription failures get a short fallback; TTS failures never regenerate the LLM answer.
 - Chat UI: inbound Voice · Processing/Completed/Failed; outbound AI voice pill; HTML5 player when a short-lived clip is available (`GET /api/whatsapp/audio/:clipId`).
 

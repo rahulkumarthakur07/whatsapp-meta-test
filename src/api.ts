@@ -1,7 +1,21 @@
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, '') || ''
 
-/** Tell the API which public origin the UI is hosted on (tunnel / localhost). */
+/** Public API origin for Meta webhooks / OAuth (preferred over the Static Site origin). */
+export function apiPublicOrigin() {
+  if (API_BASE) {
+    try {
+      return new URL(API_BASE).origin.replace(/\/$/, '')
+    } catch {
+      return API_BASE.replace(/\/$/, '')
+    }
+  }
+  return ''
+}
+
+/** Tell the API which public origin Meta should call (API host when split). */
 function labPublicOrigin() {
+  const fromEnv = apiPublicOrigin()
+  if (fromEnv) return fromEnv
   if (typeof window === 'undefined' || !window.location?.origin) return ''
   return window.location.origin.replace(/\/$/, '')
 }
@@ -67,8 +81,12 @@ export type InstagramSafeConfig = {
   deauthorizeCallbackUrl?: string
   dataDeletionRequestUrl?: string
   loginStartUrl?: string
+  loginMode?: 'unified' | 'instagram_login'
+  configId?: string | null
   instagramLoginUrl?: string | null
   facebookLoginDialogUrl?: string | null
+  unifiedLoginUrl?: string | null
+  primaryLoginUrl?: string | null
   scopes?: string
   appId?: string | null
   hasAppSecret?: boolean
@@ -87,6 +105,9 @@ export type InstagramSafeConfig = {
   profilePictureUrl?: string | null
   webhookVerifiedAt: string | null
   webhookPostsReceived: number
+  webhookPostsRejected?: number
+  lastWebhookRejectReason?: string | null
+  lastWebhookRejectAt?: string | null
   messagesSent: number
   messagesReceived: number
   availableWebhookFields?: string[]
@@ -131,11 +152,16 @@ export type SafeConfig = {
   groqModel: string
   groqWhisperModel?: string
   voiceTranscriptionReady?: boolean
+  sttProvider?: 'groq' | 'inworld'
+  inworldSttModel?: string
   ttsModel?: string
   ttsVoice?: string
   ttsVoices?: string[]
-  /** local = Piper, groq = Orpheus, auto = Piper then Orpheus then gTTS */
-  ttsProvider?: 'auto' | 'local' | 'groq'
+  /** local = Piper, groq = Orpheus, inworld = Inworld TTS, auto = Piper then Orpheus then gTTS */
+  ttsProvider?: 'auto' | 'local' | 'groq' | 'inworld'
+  inworldVoiceId?: string
+  inworldTtsModel?: string
+  inworldTtsVoices?: string[]
   responseMode?: 'text' | 'voice' | 'both'
   voiceReplyReady?: boolean
   piperReady?: boolean
@@ -146,7 +172,10 @@ export type SafeConfig = {
   hasGeminiApiKey: boolean
   geminiApiKeyMasked: string | null
   geminiModel: string
-  aiProvider: 'groq' | 'gemini' | 'ollama'
+  hasInworldApiKey?: boolean
+  inworldApiKeyMasked?: string | null
+  inworldModel?: string
+  aiProvider: 'groq' | 'gemini' | 'ollama' | 'inworld'
   ollamaBaseUrl?: string
   ollamaModel?: string
   autoReplyEnabled: boolean
@@ -282,6 +311,7 @@ export type PlaygroundSettingsSafe = {
   metaAppId: string | null
   hasMetaAppSecret: boolean
   metaAppSecretMasked: string | null
+  facebookLoginConfigId?: string | null
   instagramOauthScopes: string
   publicBaseUrl?: string | null
   notes: string
@@ -295,6 +325,7 @@ export type PlaygroundSettingsSafe = {
 export type PlaygroundSettingsUpdate = {
   metaAppId?: string
   metaAppSecret?: string
+  facebookLoginConfigId?: string
   instagramOauthScopes?: string
   publicBaseUrl?: string
   notes?: string
@@ -461,6 +492,35 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  simulateInstagramInbound: (body?: { senderId?: string; text?: string }) =>
+    request<{
+      ok: boolean
+      simulated?: boolean
+      senderId?: string
+      text?: string
+      messageId?: string
+      note?: string
+      error?: string
+      config?: InstagramSafeConfig
+    }>('/api/instagram/simulate-inbound', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  simulateWhatsAppInbound: (body?: { from?: string; phone?: string; text?: string }) =>
+    request<{
+      ok: boolean
+      simulated?: boolean
+      from?: string
+      text?: string
+      messageId?: string
+      note?: string
+      error?: string
+      autoReplyEnabled?: boolean
+      whatsappConfigured?: boolean
+    }>('/api/whatsapp/simulate-inbound', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
   checkWebhookSubscription: () =>
     request<{
       ok: boolean
@@ -494,15 +554,20 @@ export const api = {
   saveAutoReply: (body: {
     knowledgeDocument?: string
     autoReplyEnabled?: boolean
-    aiProvider?: 'groq' | 'gemini' | 'ollama'
+    aiProvider?: 'groq' | 'gemini' | 'ollama' | 'inworld'
     groqModel?: string
     groqApiKey?: string
     geminiModel?: string
     geminiApiKey?: string
     ollamaBaseUrl?: string
     ollamaModel?: string
+    inworldModel?: string
+    inworldApiKey?: string
+    inworldVoiceId?: string
+    inworldTtsModel?: string
     responseMode?: 'text' | 'voice' | 'both'
-    ttsProvider?: 'auto' | 'local' | 'groq'
+    ttsProvider?: 'auto' | 'local' | 'groq' | 'inworld'
+    sttProvider?: 'groq' | 'inworld'
     ttsVoice?: string
     ttsModel?: string
   }) =>
@@ -523,7 +588,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ question, phone }),
     }),
-  testTts: (text?: string, voice?: string, provider?: 'auto' | 'local' | 'groq') =>
+  testTts: (text?: string, voice?: string, provider?: 'auto' | 'local' | 'groq' | 'inworld') =>
     request<{
       ok: boolean
       error?: string

@@ -1132,6 +1132,38 @@ a.btn[aria-disabled='true'] {
   flex-shrink: 0;
 }
 
+.chat-channel-toggle {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.35rem;
+  padding: 0.55rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.chat-channel-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 0.4rem 0.55rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chat-channel-btn:hover {
+  background: #f8fafc;
+  color: var(--text);
+}
+
+.chat-channel-btn.active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+  color: var(--text);
+}
+
 .chat-list {
   flex: 1;
   min-height: 0;

@@ -1,6 +1,7 @@
 import './style.css'
 import {
   api,
+  apiPublicOrigin,
   openEventStream,
   type AiActivityEntry,
   type ConversationSummary,
@@ -61,7 +62,7 @@ const SECTION_META: Record<Section, { title: string; subtitle: string }> = {
   },
   messages: {
     title: 'Chat',
-    subtitle: 'Live conversation from real Meta sends and webhook receives.',
+    subtitle: 'WhatsApp or Instagram threads from Meta sends and webhook receives.',
   },
   events: {
     title: 'Webhook events',
@@ -80,10 +81,12 @@ const state = {
   health: null as HealthResponse | null,
   events: [] as StoredEvent[],
   conversations: [] as ConversationSummary[],
+  waConversations: [] as ConversationSummary[],
   aiActivities: [] as AiActivityEntry[],
   aiTools: [] as string[],
   selectedAiActivityId: '' as string,
   selectedChatPhone: '' as string,
+  chatChannel: 'whatsapp' as 'whatsapp' | 'instagram',
   selectedMemoryCount: 0,
   loading: false,
   showConnectForm: false,
@@ -114,15 +117,17 @@ function isLocalHostOrigin(origin: string) {
   }
 }
 
-/** Prefer the browser's public site domain over a stale localhost server value. */
+/** Prefer API host (VITE_API_BASE) for Meta callback/OAuth URLs when UI is hosted separately. */
 function hostedOrigin(serverUrl?: string | null) {
+  const apiHost = apiPublicOrigin()
   const browser = (typeof window !== 'undefined' ? window.location.origin : '').replace(/\/$/, '')
   const server = String(serverUrl || '').replace(/\/$/, '')
   const saved = String(state.playground?.publicBaseUrl || '').replace(/\/$/, '')
-  if (browser && !isLocalHostOrigin(browser)) return browser
+  if (apiHost && !isLocalHostOrigin(apiHost)) return apiHost
   if (server && !isLocalHostOrigin(server)) return server
   if (saved && !isLocalHostOrigin(saved)) return saved
-  return browser || server || saved || 'http://localhost:3001'
+  if (browser && !isLocalHostOrigin(browser)) return browser
+  return apiHost || server || saved || browser || 'http://localhost:3001'
 }
 
 function labPath(pathname: string, serverUrl?: string | null) {
@@ -154,7 +159,7 @@ async function syncHostedOriginFromBrowser() {
     if (result.config) state.config = result.config
     if (result.settings) state.playground = result.settings
   } catch {
-    /* proxy may strip custom routes until redeploy */
+    /* API may be down until Web Service is deployed */
   }
 }
 
@@ -172,26 +177,42 @@ function formatChatTime(iso: string | null | undefined) {
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 
+function eventChannel(event: StoredEvent): 'whatsapp' | 'instagram' {
+  const payload = event.payload as { channel?: string } | null
+  if (payload?.channel === 'instagram') return 'instagram'
+  return 'whatsapp'
+}
+
+function contactIdForEvent(
+  event: StoredEvent,
+  channel: 'whatsapp' | 'instagram' = state.chatChannel,
+) {
+  const raw =
+    event.type === 'incoming_message' || event.direction === 'incoming'
+      ? event.sender
+      : event.recipient
+  if (channel === 'instagram') return String(raw || '').trim()
+  return normalizePhone(raw)
+}
+
 function peerPhoneFromEvents(events: StoredEvent[]) {
   for (const event of events) {
+    if (eventChannel(event) !== 'whatsapp') continue
     if (event.type === 'incoming_message' && event.sender) return normalizePhone(event.sender)
     if (event.type === 'outgoing_message' && event.recipient) return normalizePhone(event.recipient)
   }
   return normalizePhone(state.config?.testRecipient) || null
 }
 
-function contactPhoneForEvent(event: StoredEvent) {
-  if (event.type === 'incoming_message') return normalizePhone(event.sender)
-  if (event.type === 'outgoing_message') return normalizePhone(event.recipient)
-  if (event.direction === 'incoming') return normalizePhone(event.sender)
-  return normalizePhone(event.recipient)
-}
-
-function buildConversationsFromEvents(events: StoredEvent[]): ConversationSummary[] {
+function buildConversationsFromEvents(
+  events: StoredEvent[],
+  channel: 'whatsapp' | 'instagram' = state.chatChannel,
+): ConversationSummary[] {
   const map = new Map<string, ConversationSummary>()
   for (const event of events) {
     if (event.type !== 'incoming_message' && event.type !== 'outgoing_message') continue
-    const phone = contactPhoneForEvent(event)
+    if (eventChannel(event) !== channel) continue
+    const phone = contactIdForEvent(event, channel)
     if (!phone) continue
     const current = map.get(phone) || {
       phone,
@@ -226,10 +247,16 @@ function statusBadge(ok: boolean | null, okLabel: string, badLabel: string, pend
   return `<span class="badge warn">${escapeHtml(pendingLabel)}</span>`
 }
 
-function conversationEvents(events: StoredEvent[], phone?: string) {
-  const wanted = normalizePhone(phone)
+function conversationEvents(
+  events: StoredEvent[],
+  phone?: string,
+  channel: 'whatsapp' | 'instagram' = state.chatChannel,
+) {
+  const wanted =
+    channel === 'instagram' ? String(phone || '').trim() : normalizePhone(phone)
   return events
     .filter((e) => {
+      if (eventChannel(e) !== channel) return false
       if (
         !(
           e.type === 'incoming_message' ||
@@ -240,7 +267,7 @@ function conversationEvents(events: StoredEvent[], phone?: string) {
         return false
       }
       if (!wanted) return true
-      return contactPhoneForEvent(e) === wanted
+      return contactIdForEvent(e, channel) === wanted
     })
     .slice()
     .reverse()
@@ -510,15 +537,15 @@ function renderPlayground() {
 
       <section class="card">
         <h2>Meta App</h2>
-        <p class="empty">Used for Instagram Business Login, webhooks, and privacy callbacks on the Instagram screen.</p>
+        <p class="empty">For new Meta apps use Unified Login: Meta App ID + App Secret + Configuration ID (config_id).</p>
         <form id="playground-meta-form" class="form-grid">
           <div class="grid grid-2">
             <div class="field">
-              <label for="pg-meta-app-id">Instagram / Meta App ID</label>
-              <input id="pg-meta-app-id" name="metaAppId" value="${escapeHtml(pg?.metaAppId || '')}" placeholder="From Meta → Instagram → Business login settings" />
+              <label for="pg-meta-app-id">Meta App ID</label>
+              <input id="pg-meta-app-id" name="metaAppId" value="${escapeHtml(pg?.metaAppId || '')}" placeholder="App settings → Basic → App ID" />
             </div>
             <div class="field">
-              <label for="pg-meta-app-secret">Instagram / Meta App Secret</label>
+              <label for="pg-meta-app-secret">Meta App Secret</label>
               <div class="token-row">
                 <input id="pg-meta-app-secret" name="metaAppSecret" type="password" value="" placeholder="${pg?.hasMetaAppSecret ? 'Saved (' + escapeHtml(pg?.metaAppSecretMasked || '••••') + ') - leave blank to keep' : 'App secret from Meta'}" autocomplete="off" />
                 <button class="btn" type="button" data-action="toggle-pg-secret">Show</button>
@@ -526,15 +553,20 @@ function renderPlayground() {
             </div>
           </div>
           <div class="field">
-            <label for="pg-public-base">Public site domain</label>
-            <div class="copy-row">
-              <input id="pg-public-base" name="publicBaseUrl" value="${escapeHtml(pg?.publicBaseUrl || hostedOrigin(state.config?.publicBaseUrl))}" placeholder="https://yetiwize.com" />
-              <button class="btn" type="button" id="playground-use-browser-origin">Use this site</button>
-            </div>
-            <p class="empty">Saved so Callback URL and OAuth redirect keep your real domain (not localhost:3001) behind reverse proxies.</p>
+            <label for="pg-login-config-id">Facebook Login Configuration ID (config_id)</label>
+            <input id="pg-login-config-id" name="facebookLoginConfigId" value="${escapeHtml(pg?.facebookLoginConfigId || '')}" placeholder="e.g. 1473740971624932 from Unified Login" />
+            <p class="empty">Required for newer Meta apps. Stops "Invalid platform app" from Instagram Login.</p>
           </div>
           <div class="field">
-            <label for="pg-ig-scopes">Instagram Login scopes (comma-separated)</label>
+            <label for="pg-public-base">Public API domain (Meta callbacks)</label>
+            <div class="copy-row">
+              <input id="pg-public-base" name="publicBaseUrl" value="${escapeHtml(pg?.publicBaseUrl || hostedOrigin(state.config?.publicBaseUrl))}" placeholder="https://whatsapp-meta-api.onrender.com" />
+              <button class="btn" type="button" id="playground-use-browser-origin">Use API host</button>
+            </div>
+            <p class="empty">Must be the API Web Service URL, not the Static Site.</p>
+          </div>
+          <div class="field">
+            <label for="pg-ig-scopes">Legacy Instagram Login scopes (only if no config_id)</label>
             <input id="pg-ig-scopes" name="instagramOauthScopes" value="${escapeHtml(pg?.instagramOauthScopes || 'instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments,instagram_business_content_publish')}" />
           </div>
           <div class="field">
@@ -588,7 +620,7 @@ function bindPlayground() {
 
   document.getElementById('playground-use-browser-origin')?.addEventListener('click', () => {
     const input = document.getElementById('pg-public-base') as HTMLInputElement | null
-    if (input) input.value = window.location.origin.replace(/\/$/, '')
+    if (input) input.value = hostedOrigin(state.config?.publicBaseUrl)
   })
 
   document.getElementById('playground-meta-form')?.addEventListener('submit', async (e) => {
@@ -598,12 +630,14 @@ function bindPlayground() {
     const fd = new FormData(form)
     const payload: {
       metaAppId: string
+      facebookLoginConfigId: string
       instagramOauthScopes: string
       publicBaseUrl: string
       notes: string
       metaAppSecret?: string
     } = {
       metaAppId: String(fd.get('metaAppId') || '').trim(),
+      facebookLoginConfigId: String(fd.get('facebookLoginConfigId') || '').trim(),
       instagramOauthScopes: String(fd.get('instagramOauthScopes') || '').trim(),
       publicBaseUrl: String(fd.get('publicBaseUrl') || '').trim().replace(/\/$/, ''),
       notes: String(fd.get('notes') || ''),
@@ -796,17 +830,18 @@ function renderInstagram() {
   const igConnected = Boolean(ig?.connected)
   const showIgForm = state.showIgConnectForm || !igConnected
   const igCallback = labPath('/webhooks/instagram', base)
+  const loginMode = ig?.loginMode || (ig?.configId || state.playground?.facebookLoginConfigId ? 'unified' : 'instagram_login')
   const igOauthRedirect =
     ig?.oauthRedirectOverride?.trim() ||
     ig?.oauthRedirectUri ||
-    labPath('/auth/instagram/callback', base)
+    (loginMode === 'unified'
+      ? labPath('/auth/facebook/callback', base)
+      : labPath('/auth/instagram/callback', base))
   const igVerify = ig?.verifyToken || ''
   const igVerifyMasked = ig?.verifyTokenMasked || (igVerify ? `${igVerify.slice(0, 4)}…` : 'Not set')
   const igVerified = Boolean(ig?.webhookVerifiedAt)
-  const igLoginUrl = ig?.instagramLoginUrl || null
-  const igScopes =
-    ig?.scopes ||
-    'instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments,instagram_business_content_publish'
+  const igLoginUrl = ig?.primaryLoginUrl || ig?.unifiedLoginUrl || ig?.instagramLoginUrl || null
+  const configId = ig?.configId || state.playground?.facebookLoginConfigId || ''
   const availableFields = ig?.availableWebhookFields || [
     'messages',
     'messaging_seen',
@@ -878,29 +913,29 @@ function renderInstagram() {
       </section>
 
       <section class="card meta-section" id="ig-step-business-login-settings">
-        <h2>1. Set up Instagram business login</h2>
+        <h2>1. Set up Unified Login / Facebook Login for Business</h2>
         <p class="empty">
-          Meta path: <span class="mono">Instagram → API setup with Instagram login → 3. Set up Instagram business login → Business login settings</span>.
-          Save Instagram App ID and Instagram App Secret in Playground settings (lab store).
+          Newer Meta apps use Unified Login. Save Meta App ID, App Secret, and Configuration ID in Playground settings.
+          Login mode now: <span class="mono">${escapeHtml(loginMode)}</span>.
         </p>
         <div class="product-stats">
-          <div><span class="stat-label">Instagram / Meta App ID</span><div class="stat-value sm mono">${escapeHtml(ig?.appId || state.playground?.metaAppId || 'Not set')}</div></div>
+          <div><span class="stat-label">Meta App ID</span><div class="stat-value sm mono">${escapeHtml(ig?.appId || state.playground?.metaAppId || 'Not set')}</div></div>
           <div><span class="stat-label">App Secret</span><div class="stat-value sm mono">${escapeHtml(ig?.appSecretMasked || state.playground?.metaAppSecretMasked || 'Not set')}</div></div>
+          <div><span class="stat-label">Configuration ID</span><div class="stat-value sm mono">${escapeHtml(configId || 'Not set')}</div></div>
           <div><span class="stat-label">API version</span><div class="stat-value sm mono">${escapeHtml(ig?.apiVersion || 'v21.0')}</div></div>
-          <div><span class="stat-label">Permissions (scope)</span><div class="stat-value sm mono">${escapeHtml(igScopes)}</div></div>
         </div>
         <div class="row product-actions">
-          <button class="btn" type="button" id="goto-playground-settings">Edit App ID / Secret</button>
+          <button class="btn" type="button" id="goto-playground-settings">Edit App ID / Secret / config_id</button>
         </div>
       </section>
 
       <section class="card meta-section" id="ig-step-oauth-redirect">
         <h2>2. OAuth redirect URIs</h2>
         <p class="empty">
-          Paste this into Meta <span class="mono">Business login settings → OAuth redirect URIs</span>.
-          Must match exactly (including https and no extra path).
+          Paste into Meta Unified Login / Facebook Login for Business → Redirect URL.
+          Must match exactly. For Unified Login use the Facebook callback path.
         </p>
-        ${copyRow('OAuth redirect URI', igOauthRedirect, 'Valid OAuth Redirect URIs')}
+        ${copyRow('OAuth redirect URI', igOauthRedirect, loginMode === 'unified' ? 'auth/facebook/callback' : 'auth/instagram/callback')}
         <form id="ig-oauth-redirect-form" class="form-grid">
           <div class="field">
             <label for="ig-oauth-redirect">Optional override (leave blank to keep auto domain)</label>
@@ -916,19 +951,23 @@ function renderInstagram() {
       </section>
 
       <section class="card meta-section" id="ig-step-business-login-url">
-        <h2>3. Generate Business Login URL</h2>
+        <h2>3. Generate Login URL</h2>
         <p class="empty">
-          Meta calls this the embed URL / Business Login URL
-          (<span class="mono">instagram.com/oauth/authorize</span>).
+          ${
+            loginMode === 'unified'
+              ? 'Uses Facebook dialog with <span class="mono">config_id</span> (Unified Login). Avoids "Invalid platform app".'
+              : 'Uses Instagram Login authorize URL. If Meta shows Invalid platform app, add Configuration ID and regenerate.'
+          }
           Lab mints a fresh CSRF <span class="mono">state</span> (10 minutes, single use).
         </p>
         <div class="row product-actions">
-          <button class="btn primary" type="button" id="ig-generate-login-url">Generate Business Login URL</button>
-          <a class="btn ${igLoginUrl ? '' : 'disabled'}" id="ig-open-login-link" href="${igLoginUrl || '#'}" ${igLoginUrl ? 'target="_blank" rel="noreferrer"' : 'aria-disabled="true"'}>Open Instagram Login</a>
+          <button class="btn primary" type="button" id="ig-generate-login-url">Generate Login URL</button>
+          <a class="btn ${igLoginUrl ? '' : 'disabled'}" id="ig-open-login-link" href="${igLoginUrl || '#'}" ${igLoginUrl ? 'target="_blank" rel="noreferrer"' : 'aria-disabled="true"'}>Open Login</a>
         </div>
         <div class="meta-url-list meta-login-url-block">
-          ${copyRow('Business Login URL', igLoginUrl || '(generate first)', 'client_id + redirect_uri + scope + state')}
+          ${copyRow('Login URL', igLoginUrl || '(generate first)', loginMode === 'unified' ? 'facebook.com/dialog/oauth + config_id' : 'instagram.com/oauth/authorize')}
           ${copyRow('OAuth state', ig?.oauthState || '(generate first)', 'validated on callback')}
+          ${configId ? copyRow('Configuration ID', configId) : ''}
         </div>
         <div id="ig-login-url-feedback" class="feedback hidden"></div>
       </section>
@@ -977,9 +1016,31 @@ function renderInstagram() {
       <section class="card meta-section" id="ig-step-configure-webhooks">
         <h2>5. Configure webhooks</h2>
         <p class="empty">
-          Meta path: <span class="mono">Instagram → API setup with Instagram login → Configure webhooks</span>.
-          Paste Callback URL + Verify token, then click Verify and save. Do not use the OAuth redirect URI here.
+          Meta path:
+          <span class="mono">${
+            loginMode === 'unified'
+              ? 'Instagram → API setup with Unified login → Configure webhooks'
+              : 'Instagram → API setup with Instagram login → Configure webhooks'
+          }</span>.
+          Paste Callback URL + Verify token, then click <strong>Verify and save</strong>.
+          Also tick field <span class="mono">messages</span> in that Meta screen.
+          Do not paste the OAuth redirect URI here.
         </p>
+        ${
+          ig?.webhookSubscribed && (ig?.webhookPostsReceived || 0) === 0
+            ? `<p class="feedback warn" style="display:block">
+                Subscribe is OK, but Meta has sent <strong>0 webhook POSTs</strong> yet.
+                Finish Verify and save in Meta, then have <em>another</em> Instagram account DM
+                <strong>@${escapeHtml(ig?.username || 'your_account')}</strong>
+                (sending outbound from your account does not create inbound webhook events).
+                ${
+                  ig?.webhookPostsRejected
+                    ? ` Signature rejects: ${ig.webhookPostsRejected} (${escapeHtml(ig.lastWebhookRejectReason || '')}). Check App Secret.`
+                    : ''
+                }
+              </p>`
+            : ''
+        }
         ${copyRow('Callback URL', igCallback, 'HTTPS public URL ending in /webhooks/instagram')}
         <div class="meta-url-row">
           <div class="meta-url-label">
@@ -994,9 +1055,9 @@ function renderInstagram() {
         </div>
         <div class="product-stats meta-webhook-stats">
           <div><span class="stat-label">GET hub.challenge</span><div class="stat-value sm">${igVerified ? 'Passed' : 'Waiting for Meta verify'}</div></div>
+          <div><span class="stat-label">Webhook POSTs</span><div class="stat-value sm">${ig?.webhookPostsReceived ?? 0}</div></div>
+          <div><span class="stat-label">Signature rejects</span><div class="stat-value sm">${ig?.webhookPostsRejected ?? 0}</div></div>
           <div><span class="stat-label">Signature check</span><div class="stat-value sm">${ig?.signatureVerificationRequired ? 'X-Hub-Signature-256 required' : 'Set App Secret to enable'}</div></div>
-          <div><span class="stat-label">Dedupe</span><div class="stat-value sm">By message mid</div></div>
-          <div><span class="stat-label">Stored events</span><div class="stat-value sm">${(ig?.recentWebhookEvents || []).length}</div></div>
         </div>
         ${
           (ig?.recentWebhookEvents || []).length
@@ -1054,7 +1115,10 @@ function renderInstagram() {
 
       <section class="card meta-section" id="ig-step-test-messaging">
         <h2>7. Test Instagram messaging</h2>
-        <p class="empty">Send a DM to the connected professional account, or use Chat after a recipient IGSID is known.</p>
+        <p class="empty">
+          Real test: another account DMs <strong>@${escapeHtml(ig?.username || 'connected_account')}</strong>.
+          Lab test: Simulate inbound fills Chat → Instagram without Meta delivery.
+        </p>
         <div class="product-stats">
           <div><span class="stat-label">Messages received</span><div class="stat-value sm">${ig?.messagesReceived ?? 0}</div></div>
           <div><span class="stat-label">Messages sent</span><div class="stat-value sm">${ig?.messagesSent ?? 0}</div></div>
@@ -1062,7 +1126,8 @@ function renderInstagram() {
           <div><span class="stat-label">Page ID</span><div class="stat-value sm mono">${escapeHtml(ig?.pageId || '-')}</div></div>
         </div>
         <div class="row product-actions">
-          <button class="btn" type="button" id="ig-goto-chat">Open Chat</button>
+          <button class="btn primary" type="button" id="ig-simulate-inbound">Simulate inbound DM</button>
+          <button class="btn" type="button" id="ig-goto-chat">Open Instagram Chat</button>
           <button class="btn" type="button" id="ig-goto-events">Open webhook events</button>
         </div>
       </section>
@@ -1236,13 +1301,19 @@ function bindInstagram() {
   })
 
   document.getElementById('ig-use-this-domain')?.addEventListener('click', async () => {
-    const origin = window.location.origin.replace(/\/$/, '')
+    const origin = hostedOrigin(state.config?.publicBaseUrl)
     try {
       const result = await api.setPublicBaseUrl(origin, isLocalHostOrigin(origin))
       if (!result.ok) throw new Error(result.error || 'Could not save domain')
       if (result.config) state.config = result.config
       if (result.settings) state.playground = result.settings
-      toast(isLocalHostOrigin(origin) ? 'Saved local origin' : 'Public site domain saved')
+      toast(
+        isLocalHostOrigin(origin)
+          ? 'Saved local origin'
+          : apiPublicOrigin()
+            ? 'API public domain saved (for Meta webhooks)'
+            : 'Public site domain saved',
+      )
       renderSection()
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Save domain failed', 'err')
@@ -1255,8 +1326,28 @@ function bindInstagram() {
   })
 
   document.getElementById('ig-goto-chat')?.addEventListener('click', () => {
+    state.chatChannel = 'instagram'
+    state.selectedChatPhone = ''
     state.section = 'messages'
     renderShell()
+  })
+  document.getElementById('ig-simulate-inbound')?.addEventListener('click', async () => {
+    try {
+      const result = await api.simulateInstagramInbound({
+        text: 'Lab test inbound DM (simulate)',
+      })
+      if (result.config && state.config) {
+        state.config = { ...state.config, instagram: result.config }
+      }
+      state.chatChannel = 'instagram'
+      if (result.senderId) state.selectedChatPhone = result.senderId
+      toast('Simulated Instagram inbound - open Chat → Instagram')
+      await refreshAll(false)
+      state.section = 'messages'
+      renderShell()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Simulate inbound failed', 'err')
+    }
   })
   document.getElementById('ig-goto-events')?.addEventListener('click', () => {
     state.section = 'events'
@@ -1612,6 +1703,7 @@ function renderAutoReply() {
   const provider = cfg?.aiProvider || 'gemini'
   const mode = cfg?.responseMode || 'text'
   const tts = cfg?.ttsProvider || 'auto'
+  const stt = cfg?.sttProvider || 'groq'
   const termsBlocked =
     Boolean(cfg?.ttsNeedsTermsAcceptance) ||
     Boolean(cfg?.lastTtsError && /terms acceptance/i.test(cfg.lastTtsError))
@@ -1646,6 +1738,11 @@ function renderAutoReply() {
             <strong data-response-mode>${escapeHtml(mode)}</strong>
           </div>
           <div class="ar-status-chip">
+            <span class="stat-label">STT</span>
+            <strong>${escapeHtml(stt)}</strong>
+            <span class="empty">${cfg?.voiceTranscriptionReady ? 'ready' : 'not ready'}</span>
+          </div>
+          <div class="ar-status-chip">
             <span class="stat-label">TTS</span>
             <strong>${escapeHtml(tts)}</strong>
             <span class="empty">${cfg?.voiceReplyReady ? 'ready' : 'not ready'} · Piper ${cfg?.piperReady ? 'yes' : 'no'}</span>
@@ -1661,7 +1758,7 @@ function renderAutoReply() {
           termsBlocked
             ? `<div class="ar-alert ar-alert-warn">
                 <strong>Groq Orpheus terms needed</strong>
-                <p>Voice via Groq is blocked until an org admin accepts Orpheus terms. Use Local Piper, or accept terms then Test TTS.</p>
+                <p>Voice via Groq is blocked until an org admin accepts Orpheus terms. Use Local Piper, Inworld, or accept terms then Test TTS.</p>
                 <p class="empty mono">${escapeHtml((cfg?.lastTtsError || '').slice(0, 220))}</p>
                 <p><a href="${escapeHtml(cfg?.orpheusTermsUrl || 'https://console.groq.com/playground?model=canopylabs%2Forpheus-v1-english')}" target="_blank" rel="noopener">Open Groq Orpheus playground</a></p>
               </div>`
@@ -1678,7 +1775,7 @@ function renderAutoReply() {
         <section class="card ar-panel">
           <div class="ar-panel-head">
             <h2>1 · Chat brain</h2>
-            <p class="empty">Who writes the reply. Whisper STT stays on Groq even if chat is Ollama.</p>
+            <p class="empty">Who writes the reply. Voice STT is separate (Groq Whisper or Inworld) below.</p>
           </div>
 
           <div class="field">
@@ -1687,11 +1784,12 @@ function renderAutoReply() {
               ${choicePill('aiProvider', 'ollama', provider === 'ollama', 'Ollama', 'Local · Nepali-friendly')}
               ${choicePill('aiProvider', 'gemini', provider === 'gemini', 'Gemini', 'Cloud · free tier')}
               ${choicePill('aiProvider', 'groq', provider === 'groq', 'Groq', 'Cloud · free tier')}
+              ${choicePill('aiProvider', 'inworld', provider === 'inworld', 'Inworld', 'LLM + voice stack')}
             </div>
             <p class="empty">Provider switches as soon as you pick a card (no need to Save first).</p>
           </div>
 
-          <div class="ar-subcard" data-provider-panel="ollama">
+          <div class="ar-subcard" data-provider-panel="ollama" ${provider === 'ollama' ? '' : 'hidden'}>
             <h3>Ollama</h3>
             <div class="grid grid-2">
               <div class="field">
@@ -1705,7 +1803,23 @@ function renderAutoReply() {
             </div>
           </div>
 
-          <details class="ar-details" ${provider === 'gemini' || provider === 'groq' ? 'open' : ''}>
+          <div class="ar-subcard" data-provider-panel="inworld" ${provider === 'inworld' ? '' : 'hidden'}>
+            <h3>Inworld</h3>
+            <div class="grid grid-2">
+              <div class="field">
+                <label for="inworldModel">Chat model</label>
+                <input id="inworldModel" name="inworldModel" value="${escapeHtml(cfg?.inworldModel || 'deepinfra/meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo')}" />
+              </div>
+              <div class="field">
+                <label for="inworldApiKey">Inworld API key (blank = keep)</label>
+                <input id="inworldApiKey" name="inworldApiKey" type="password" placeholder="${escapeHtml(cfg?.hasInworldApiKey ? '•••• keep current' : 'Base64 Portal credential')}" autocomplete="off" />
+                <p class="empty mono">${escapeHtml(cfg?.inworldApiKeyMasked || 'Inworld key not set')}</p>
+              </div>
+            </div>
+            <p class="empty">Paste the full Base64 credential from Inworld Portal (same as Experiments/chatgpt-chat). Used for chat, TTS, and STT when selected.</p>
+          </div>
+
+          <details class="ar-details" ${provider === 'gemini' || provider === 'groq' || provider === 'inworld' ? 'open' : ''}>
             <summary>Cloud keys and models</summary>
             <div class="grid grid-2 ar-details-body">
               <div class="field">
@@ -1752,10 +1866,20 @@ function renderAutoReply() {
           </div>
 
           <div class="field">
+            <label>Voice recognition (STT)</label>
+            <div class="choice-grid">
+              ${choicePill('sttProvider', 'groq', stt === 'groq', 'Groq Whisper', 'whisper-large-v3')}
+              ${choicePill('sttProvider', 'inworld', stt === 'inworld', 'Inworld STT', 'inworld-stt-1')}
+            </div>
+            <p class="empty">Used when a customer sends a WhatsApp voice note. Needs the matching API key.</p>
+          </div>
+
+          <div class="field">
             <label>TTS engine</label>
             <div class="choice-grid">
               ${choicePill('ttsProvider', 'local', tts === 'local', 'Local Piper', 'On this machine')}
               ${choicePill('ttsProvider', 'groq', tts === 'groq', 'Groq Orpheus', 'Cloud voice')}
+              ${choicePill('ttsProvider', 'inworld', tts === 'inworld', 'Inworld TTS', 'Cloud voice · Ishita')}
               ${choicePill('ttsProvider', 'auto', tts === 'auto', 'Auto', 'Piper → Groq → gTTS')}
             </div>
             <p class="empty">gTTS is last-resort fallback (helps Devanagari). Voice-only never sends the answer as text.</p>
@@ -1776,6 +1900,19 @@ function renderAutoReply() {
             <div class="field">
               <label for="ttsModel">Groq TTS model</label>
               <input id="ttsModel" name="ttsModel" value="${escapeHtml(cfg?.ttsModel || 'canopylabs/orpheus-v1-english')}" />
+            </div>
+            <div class="field">
+              <label for="inworldVoiceId">Inworld TTS voice</label>
+              <input id="inworldVoiceId" name="inworldVoiceId" list="inworldVoiceList" value="${escapeHtml(cfg?.inworldVoiceId || 'Ishita')}" />
+              <datalist id="inworldVoiceList">
+                ${(cfg?.inworldTtsVoices || ['Ishita', 'Ashley', 'Sarah', 'Dennis', 'Mark', 'Olivia', 'Alex'])
+                  .map((v) => `<option value="${escapeHtml(v)}"></option>`)
+                  .join('')}
+              </datalist>
+            </div>
+            <div class="field">
+              <label for="inworldTtsModel">Inworld TTS model</label>
+              <input id="inworldTtsModel" name="inworldTtsModel" value="${escapeHtml(cfg?.inworldTtsModel || 'inworld-tts-2')}" />
             </div>
           </div>
 
@@ -1848,13 +1985,19 @@ function renderAutoReply() {
   `
 }
 
-function syncAutoReplyProviderUi(provider: 'groq' | 'gemini' | 'ollama') {
+function syncAutoReplyProviderUi(provider: 'groq' | 'gemini' | 'ollama' | 'inworld') {
   const radios = document.querySelectorAll<HTMLInputElement>('input[name="aiProvider"]')
   for (const radio of radios) {
     radio.checked = radio.value === provider
   }
   const statusEl = document.querySelector('[data-auto-reply-provider]')
   if (statusEl) statusEl.textContent = provider
+  document.querySelectorAll<HTMLElement>('[data-provider-panel]').forEach((panel) => {
+    const name = panel.dataset.providerPanel
+    if (name === 'ollama' || name === 'inworld') {
+      panel.hidden = name !== provider
+    }
+  })
 }
 
 function bindAutoReply() {
@@ -1879,7 +2022,13 @@ function bindAutoReply() {
     radio.addEventListener('change', async () => {
       if (!radio.checked) return
       const aiProvider =
-        radio.value === 'ollama' ? 'ollama' : radio.value === 'groq' ? 'groq' : 'gemini'
+        radio.value === 'ollama'
+          ? 'ollama'
+          : radio.value === 'groq'
+            ? 'groq'
+            : radio.value === 'inworld'
+              ? 'inworld'
+              : 'gemini'
       try {
         setFeedback(feedback, `Switching to ${aiProvider}…`)
         const result = await api.saveAutoReply({ aiProvider })
@@ -1911,9 +2060,13 @@ function bindAutoReply() {
     const fd = new FormData(form)
     const groqApiKey = String(fd.get('groqApiKey') || '').trim()
     const geminiApiKey = String(fd.get('geminiApiKey') || '').trim()
+    const inworldApiKey = String(fd.get('inworldApiKey') || '').trim()
     const aiProviderRaw = String(fd.get('aiProvider') || state.config?.aiProvider || 'gemini')
-    const aiProvider: 'groq' | 'gemini' | 'ollama' =
-      aiProviderRaw === 'ollama' || aiProviderRaw === 'groq' || aiProviderRaw === 'gemini'
+    const aiProvider: 'groq' | 'gemini' | 'ollama' | 'inworld' =
+      aiProviderRaw === 'ollama' ||
+      aiProviderRaw === 'groq' ||
+      aiProviderRaw === 'gemini' ||
+      aiProviderRaw === 'inworld'
         ? aiProviderRaw
         : 'gemini'
     const responseModeRaw = String(fd.get('responseMode') || 'text')
@@ -1921,23 +2074,33 @@ function bindAutoReply() {
       responseModeRaw === 'voice' || responseModeRaw === 'both' ? responseModeRaw : 'text'
     const ttsProviderRaw = String(fd.get('ttsProvider') || state.config?.ttsProvider || 'auto')
     const ttsProvider =
-      ttsProviderRaw === 'local' || ttsProviderRaw === 'groq' || ttsProviderRaw === 'auto'
+      ttsProviderRaw === 'local' ||
+      ttsProviderRaw === 'groq' ||
+      ttsProviderRaw === 'inworld' ||
+      ttsProviderRaw === 'auto'
         ? ttsProviderRaw
         : 'auto'
+    const sttProviderRaw = String(fd.get('sttProvider') || state.config?.sttProvider || 'groq')
+    const sttProvider = sttProviderRaw === 'inworld' ? 'inworld' : 'groq'
     const payload = {
       knowledgeDocument: String(fd.get('knowledgeDocument') || ''),
       groqModel: String(fd.get('groqModel') || '').trim(),
       geminiModel: String(fd.get('geminiModel') || '').trim(),
       ollamaModel: String(fd.get('ollamaModel') || '').trim(),
       ollamaBaseUrl: String(fd.get('ollamaBaseUrl') || '').trim(),
+      inworldModel: String(fd.get('inworldModel') || '').trim(),
+      inworldVoiceId: String(fd.get('inworldVoiceId') || '').trim(),
+      inworldTtsModel: String(fd.get('inworldTtsModel') || '').trim(),
       autoReplyEnabled: Boolean(fd.get('autoReplyEnabled')),
       aiProvider,
       responseMode: responseMode as 'text' | 'voice' | 'both',
-      ttsProvider: ttsProvider as 'auto' | 'local' | 'groq',
+      ttsProvider: ttsProvider as 'auto' | 'local' | 'groq' | 'inworld',
+      sttProvider: sttProvider as 'groq' | 'inworld',
       ttsVoice: String(fd.get('ttsVoice') || '').trim(),
       ttsModel: String(fd.get('ttsModel') || '').trim(),
       ...(groqApiKey ? { groqApiKey } : {}),
       ...(geminiApiKey ? { geminiApiKey } : {}),
+      ...(inworldApiKey ? { inworldApiKey } : {}),
     }
 
     try {
@@ -1948,8 +2111,10 @@ function bindAutoReply() {
       state.config = nextConfig
       const groqInput = document.getElementById('groqApiKey') as HTMLInputElement | null
       const geminiInput = document.getElementById('geminiApiKey') as HTMLInputElement | null
+      const inworldInput = document.getElementById('inworldApiKey') as HTMLInputElement | null
       if (groqInput) groqInput.value = ''
       if (geminiInput) geminiInput.value = ''
+      if (inworldInput) inworldInput.value = ''
       syncAutoReplyProviderUi(nextConfig.aiProvider || aiProvider)
       setFeedback(
         feedback,
@@ -1989,10 +2154,15 @@ function bindAutoReply() {
       'gemini'
     try {
       // Ensure test uses the radio that is currently selected
-      if (selected === 'groq' || selected === 'gemini' || selected === 'ollama') {
+      if (
+        selected === 'groq' ||
+        selected === 'gemini' ||
+        selected === 'ollama' ||
+        selected === 'inworld'
+      ) {
         if (state.config?.aiProvider !== selected) {
           const switched = await api.saveAutoReply({
-            aiProvider: selected as 'groq' | 'gemini' | 'ollama',
+            aiProvider: selected as 'groq' | 'gemini' | 'ollama' | 'inworld',
           })
           const nextConfig = switched?.config || (await api.getConfig())
           if (!nextConfig) throw new Error('Provider switch returned no config')
@@ -2030,12 +2200,16 @@ function bindAutoReply() {
     const text = String(fd.get('text') || '').trim()
     try {
       const engine = state.config?.ttsProvider || 'auto'
+      const voiceForTest =
+        engine === 'inworld'
+          ? state.config?.inworldVoiceId || 'Ishita'
+          : state.config?.ttsVoice
       setFeedback(ttsFeedback, `Generating speech (${engine})…`)
       if (ttsPlayer) {
         ttsPlayer.classList.add('hidden')
         ttsPlayer.innerHTML = ''
       }
-      const result = await api.testTts(text, state.config?.ttsVoice, engine)
+      const result = await api.testTts(text, voiceForTest, engine)
       if (result.config) state.config = result.config
       setFeedback(
         ttsFeedback,
@@ -2521,52 +2695,82 @@ async function sendMessage(
 }
 
 function ensureSelectedChat() {
-  const conversations =
-    state.conversations.length > 0
-      ? state.conversations
-      : buildConversationsFromEvents(state.events)
-  state.conversations = conversations
+  const channel = state.chatChannel
+  if (channel === 'instagram') {
+    state.conversations = buildConversationsFromEvents(state.events, 'instagram')
+  } else {
+    const fromEvents = buildConversationsFromEvents(state.events, 'whatsapp')
+    state.conversations =
+      state.waConversations.length > 0 ? state.waConversations : fromEvents
+  }
 
-  if (state.selectedChatPhone && conversations.some((c) => c.phone === state.selectedChatPhone)) {
+  if (state.selectedChatPhone && state.conversations.some((c) => c.phone === state.selectedChatPhone)) {
     return state.selectedChatPhone
   }
 
+  const igDefault = String(state.config?.instagram?.testRecipientIgsid || '').trim()
   const fallback =
-    conversations[0]?.phone ||
-    normalizePhone(state.config?.testRecipient) ||
-    peerPhoneFromEvents(state.events) ||
-    ''
+    state.conversations[0]?.phone ||
+    (channel === 'instagram'
+      ? igDefault
+      : normalizePhone(state.config?.testRecipient) || peerPhoneFromEvents(state.events) || '')
   state.selectedChatPhone = fallback
   return fallback
 }
 
 function renderMessages() {
   const cfg = state.config
+  const channel = state.chatChannel
+  const ig = cfg?.instagram
   const selected = ensureSelectedChat()
   const conversations = state.conversations
-  const messages = conversationEvents(state.events, selected)
-  const businessLabel = cfg?.verifiedName || cfg?.displayPhoneNumber || 'Your WhatsApp number'
+  const messages = conversationEvents(state.events, selected, channel)
+  const businessLabel =
+    channel === 'instagram'
+      ? ig?.username
+        ? `@${ig.username}`
+        : ig?.igUserId || 'Instagram'
+      : cfg?.verifiedName || cfg?.displayPhoneNumber || 'Your WhatsApp number'
   const selectedMeta = conversations.find((c) => c.phone === selected)
+  const emptyHint =
+    channel === 'instagram'
+      ? 'No Instagram contacts yet. Wait for a DM to your connected account, use Simulate inbound on Instagram setup, or start a chat with an IGSID.'
+      : 'No contacts yet. Simulate a customer message, or wait for a real inbound WhatsApp webhook.'
 
   return `
     <div class="chat-layout">
       <aside class="chat-list-panel">
         <div class="chat-list-head">
           <strong>Chats</strong>
-          <button class="btn ghost" type="button" id="chat-new">New</button>
+          <div class="row" style="gap:0.35rem">
+            ${
+              channel === 'whatsapp'
+                ? `<button class="btn ghost" type="button" id="chat-simulate-inbound" title="Pretend a customer texted you">Simulate in</button>`
+                : ''
+            }
+            <button class="btn ghost" type="button" id="chat-new">New</button>
+          </div>
+        </div>
+        <div class="chat-channel-toggle" role="tablist" aria-label="Chat channel">
+          <button class="chat-channel-btn${channel === 'whatsapp' ? ' active' : ''}" type="button" data-chat-channel="whatsapp">WhatsApp</button>
+          <button class="chat-channel-btn${channel === 'instagram' ? ' active' : ''}" type="button" data-chat-channel="instagram">Instagram</button>
         </div>
         <div class="chat-list" id="chat-list">
           ${
             conversations.length === 0
-              ? `<p class="empty" style="padding:0.75rem">No contacts yet. Start a chat or wait for an inbound message.</p>`
+              ? `<p class="empty" style="padding:0.75rem">${escapeHtml(emptyHint)}</p>`
               : conversations
                   .map((c) => {
                     const active = c.phone === selected ? ' active' : ''
+                    const label =
+                      channel === 'instagram' && c.phone.length > 8
+                        ? `${c.phone.slice(0, 4)}…${c.phone.slice(-4)}`
+                        : c.phone
                     return `
                     <button class="chat-list-item${active}" type="button" data-chat-phone="${escapeHtml(c.phone)}">
                       <div class="chat-list-avatar">${escapeHtml(c.phone.slice(-2))}</div>
                       <div class="chat-list-body">
-                        <strong>${escapeHtml(c.phone)}</strong>
+                        <strong title="${escapeHtml(c.phone)}">${escapeHtml(label)}</strong>
                         <span>${escapeHtml(c.lastText || 'No messages')}</span>
                       </div>
                       <small>${escapeHtml(formatChatTime(c.lastAt))}</small>
@@ -2579,20 +2783,34 @@ function renderMessages() {
 
       <div class="chat-shell">
         <header class="chat-header">
-          <div class="chat-avatar" aria-hidden="true">${escapeHtml((selected || 'WA').slice(-2))}</div>
+          <div class="chat-avatar" aria-hidden="true">${escapeHtml((selected || (channel === 'instagram' ? 'IG' : 'WA')).slice(-2))}</div>
           <div class="chat-header-text">
             <strong>${escapeHtml(selected || 'Select a chat')}</strong>
             <span>${
               selected
-                ? `via ${escapeHtml(businessLabel)} · ${selectedMeta?.count || messages.length} msgs · memory ${state.selectedMemoryCount || selectedMeta?.memoryCount || 0}`
-                : 'Pick a contact on the left'
+                ? `via ${escapeHtml(businessLabel)} · ${selectedMeta?.count || messages.length} msgs${
+                    channel === 'whatsapp'
+                      ? ` · memory ${state.selectedMemoryCount || selectedMeta?.memoryCount || 0}`
+                      : ''
+                  }`
+                : channel === 'instagram'
+                  ? 'Pick an Instagram contact (IGSID) on the left'
+                  : 'Pick a contact on the left'
             }</span>
           </div>
           <div class="chat-header-meta">
-            ${statusBadge(Boolean(cfg?.connected), 'API on', 'API off')}
-            ${statusBadge(Boolean(cfg?.autoReplyReady), 'AI on', 'AI off')}
             ${
-              selected
+              channel === 'instagram'
+                ? statusBadge(Boolean(ig?.connected), 'IG on', 'IG off')
+                : statusBadge(Boolean(cfg?.connected), 'API on', 'API off')
+            }
+            ${
+              channel === 'whatsapp'
+                ? statusBadge(Boolean(cfg?.autoReplyReady), 'AI on', 'AI off')
+                : statusBadge(Boolean(ig?.webhookSubscribed), 'Subscribed', 'Not subscribed')
+            }
+            ${
+              selected && channel === 'whatsapp'
                 ? `<button class="btn" type="button" id="chat-clear-memory" title="Forget AI memory for this number">Clear memory</button>`
                 : ''
             }
@@ -2602,11 +2820,19 @@ function renderMessages() {
         <div class="chat-thread" id="chat-thread">
           ${
             !selected
-              ? `<div class="chat-empty"><p>Select a chat</p><span>Each phone number has its own thread.</span></div>`
+              ? `<div class="chat-empty"><p>Select a chat</p><span>${
+                  channel === 'instagram'
+                    ? 'Each Instagram-scoped ID (IGSID) has its own thread.'
+                    : 'Each phone number has its own thread.'
+                }</span></div>`
               : messages.length === 0
                 ? `<div class="chat-empty">
                     <p>No messages with ${escapeHtml(selected)}</p>
-                    <span>Send below, or wait for this number to message you.</span>
+                    <span>${
+                      channel === 'instagram'
+                        ? 'Send below, or ask that person to DM your connected Instagram account.'
+                        : 'Send below, or wait for this number to message you.'
+                    }</span>
                   </div>`
                 : messages
                     .map((m) => {
@@ -2615,17 +2841,17 @@ function renderMessages() {
                         m.status && !incoming
                           ? `<span class="chat-status">${escapeHtml(m.status)}</span>`
                           : ''
-                      const voiceMeta = voiceBubbleMeta(m)
+                      const voiceMeta = channel === 'whatsapp' ? voiceBubbleMeta(m) : ''
                       const clipId =
                         m.audioClipId ||
                         (m.payload as { audioClipId?: string } | null)?.audioClipId ||
                         null
                       const player =
-                        clipId
+                        channel === 'whatsapp' && clipId
                           ? `<audio class="chat-audio" controls preload="none" src="/api/whatsapp/audio/${encodeURIComponent(clipId)}">
                                Your browser cannot play this audio.
                              </audio>`
-                          : m.messageType === 'audio'
+                          : channel === 'whatsapp' && m.messageType === 'audio'
                             ? `<p class="empty chat-audio-missing">Playback unavailable (clip expired or not stored)</p>`
                             : ''
                       return `
@@ -2646,20 +2872,38 @@ function renderMessages() {
           }
         </div>
 
+        ${
+          channel === 'whatsapp' && !cfg?.configured
+            ? `<p class="empty" style="padding:0.5rem 0.75rem 0">Meta not connected. Use <strong>Simulate in</strong> to test customer → AI → Chat (lab_local). Real phones need WhatsApp Connect.</p>`
+            : ''
+        }
         <form class="chat-composer" id="chat-form">
           <input
             class="chat-to"
             id="chat-to"
             name="to"
-            value="${escapeHtml(selected || cfg?.testRecipient || '')}"
-            placeholder="Recipient phone"
-            aria-label="Recipient phone"
+            value="${escapeHtml(
+              selected ||
+                (channel === 'instagram'
+                  ? ig?.testRecipientIgsid || ''
+                  : cfg?.testRecipient || ''),
+            )}"
+            placeholder="${channel === 'instagram' ? 'Recipient IGSID' : 'Recipient phone'}"
+            aria-label="${channel === 'instagram' ? 'Recipient Instagram-scoped ID' : 'Recipient phone'}"
           />
           <textarea
             id="chat-text"
             name="text"
             rows="1"
-            placeholder="${selected ? 'Type a message' : 'Select or enter a phone first'}"
+            placeholder="${
+              selected
+                ? channel === 'whatsapp' && !cfg?.configured
+                  ? 'Type then Simulate in (customer message) — or Connect WhatsApp to Send'
+                  : 'Type a message'
+                : channel === 'instagram'
+                  ? 'Select or enter an IGSID first'
+                  : 'Select or enter a phone first'
+            }"
             aria-label="Message text"
           ></textarea>
           <button class="btn primary chat-send" type="submit">Send</button>
@@ -2687,8 +2931,9 @@ async function refreshSelectedMemory(phone: string) {
 function bindChat() {
   const thread = document.getElementById('chat-thread')
   if (thread) thread.scrollTop = thread.scrollHeight
+  const channel = state.chatChannel
 
-  if (state.selectedChatPhone) {
+  if (state.selectedChatPhone && channel === 'whatsapp') {
     void refreshSelectedMemory(state.selectedChatPhone).then(() => {
       const label = document.querySelector('.chat-header-text span')
       if (label && state.selectedChatPhone) {
@@ -2700,16 +2945,69 @@ function bindChat() {
     })
   }
 
+  document.querySelectorAll<HTMLButtonElement>('[data-chat-channel]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.chatChannel === 'instagram' ? 'instagram' : 'whatsapp'
+      if (state.chatChannel === next) return
+      state.chatChannel = next
+      state.selectedChatPhone = ''
+      state.selectedMemoryCount = 0
+      ensureSelectedChat()
+      renderSection()
+    })
+  })
+
+  document.getElementById('chat-simulate-inbound')?.addEventListener('click', async () => {
+    if (state.chatChannel !== 'whatsapp') return
+    const feedback = document.getElementById('chat-feedback')
+    const textArea = document.getElementById('chat-text') as HTMLTextAreaElement | null
+    const toInput = document.getElementById('chat-to') as HTMLInputElement | null
+    const from =
+      normalizePhone(toInput?.value || state.selectedChatPhone || state.config?.testRecipient || '') ||
+      '9779800000001'
+    const text =
+      String(textArea?.value || '').trim() ||
+      'Hello from lab simulate-inbound'
+    try {
+      setFeedback(feedback, `Simulating customer message from ${from}…`)
+      state.section = 'messages'
+      state.selectedChatPhone = from
+      const result = await api.simulateWhatsAppInbound({ from, text })
+      if (textArea) textArea.value = ''
+      setFeedback(
+        feedback,
+        `${result.note || 'Simulated inbound'}\nFrom ${result.from} · ${result.messageId || ''}`,
+        'ok',
+      )
+      toast(result.whatsappConfigured ? 'Simulated inbound (live Meta send if auto-reply on)' : 'Simulated inbound → AI → lab Chat')
+      // SSE should paint Chat; light refresh keeps conversations in sync if SSE lags.
+      void api.events(80).then((res) => {
+        for (const event of [...res.events].reverse()) mergeEvent(event)
+        state.waConversations = buildConversationsFromEvents(state.events, 'whatsapp')
+        ensureSelectedChat()
+        if (state.section === 'messages') renderSection()
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Simulate inbound failed'
+      setFeedback(feedback, message, 'err')
+      toast(message, 'err')
+    }
+  })
+
   document.querySelectorAll<HTMLButtonElement>('[data-chat-phone]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.selectedChatPhone = normalizePhone(btn.dataset.chatPhone)
+      const id =
+        state.chatChannel === 'instagram'
+          ? String(btn.dataset.chatPhone || '').trim()
+          : normalizePhone(btn.dataset.chatPhone)
+      state.selectedChatPhone = id
       renderSection()
     })
   })
 
   document.getElementById('chat-clear-memory')?.addEventListener('click', async () => {
     const phone = state.selectedChatPhone
-    if (!phone) return
+    if (!phone || state.chatChannel !== 'whatsapp') return
     const ok = window.confirm(`Clear AI memory for ${phone}? The bot will forget earlier turns for this number.`)
     if (!ok) return
     try {
@@ -2723,6 +3021,24 @@ function bindChat() {
   })
 
   document.getElementById('chat-new')?.addEventListener('click', () => {
+    if (state.chatChannel === 'instagram') {
+      const igsid = window.prompt(
+        'New Instagram chat (recipient IGSID from an inbound DM)',
+        state.config?.instagram?.testRecipientIgsid || '',
+      )
+      if (!igsid) return
+      const id = igsid.trim()
+      if (!id) {
+        toast('Enter a valid Instagram-scoped ID', 'err')
+        return
+      }
+      if (!state.conversations.some((c) => c.phone === id)) {
+        state.conversations = [{ phone: id, lastText: null, lastAt: null, count: 0 }, ...state.conversations]
+      }
+      state.selectedChatPhone = id
+      renderSection()
+      return
+    }
     const phone = window.prompt('New chat phone number (with country code)', state.config?.testRecipient || '')
     if (!phone) return
     const normalized = normalizePhone(phone)
@@ -2730,13 +3046,14 @@ function bindChat() {
       toast('Enter a valid phone number', 'err')
       return
     }
-    if (!state.conversations.some((c) => c.phone === normalized)) {
-      state.conversations = [
+    if (!state.waConversations.some((c) => c.phone === normalized)) {
+      state.waConversations = [
         { phone: normalized, lastText: null, lastAt: null, count: 0 },
-        ...state.conversations,
+        ...state.waConversations,
       ]
     }
     state.selectedChatPhone = normalized
+    ensureSelectedChat()
     renderSection()
   })
 
@@ -2746,15 +3063,25 @@ function bindChat() {
   const toInput = document.getElementById('chat-to') as HTMLInputElement | null
 
   toInput?.addEventListener('change', () => {
+    if (state.chatChannel === 'instagram') {
+      const id = toInput.value.trim()
+      if (!id) return
+      state.selectedChatPhone = id
+      if (!state.conversations.some((c) => c.phone === id)) {
+        state.conversations = [{ phone: id, lastText: null, lastAt: null, count: 0 }, ...state.conversations]
+      }
+      return
+    }
     const normalized = normalizePhone(toInput.value)
     if (!normalized) return
     state.selectedChatPhone = normalized
-    if (!state.conversations.some((c) => c.phone === normalized)) {
-      state.conversations = [
+    if (!state.waConversations.some((c) => c.phone === normalized)) {
+      state.waConversations = [
         { phone: normalized, lastText: null, lastAt: null, count: 0 },
-        ...state.conversations,
+        ...state.waConversations,
       ]
     }
+    ensureSelectedChat()
   })
 
   textArea?.addEventListener('keydown', (e) => {
@@ -2767,14 +3094,42 @@ function bindChat() {
   form?.addEventListener('submit', async (e) => {
     e.preventDefault()
     const fd = new FormData(form)
-    const to = normalizePhone(String(fd.get('to') || ''))
     const text = String(fd.get('text') || '').trim()
-    if (!to) {
-      setFeedback(feedback, 'Choose or enter a phone number first.', 'warn')
-      return
-    }
     if (!text) {
       setFeedback(feedback, 'Type a message first.', 'warn')
+      return
+    }
+    if (state.chatChannel === 'instagram') {
+      const to = String(fd.get('to') || '').trim()
+      if (!to) {
+        setFeedback(feedback, 'Choose or enter an Instagram recipient IGSID first.', 'warn')
+        return
+      }
+      state.selectedChatPhone = to
+      try {
+        setFeedback(feedback, 'Sending via Instagram Messaging API…')
+        const result = await api.sendInstagram({ to, text })
+        if (result.config && state.config) {
+          state.config = { ...state.config, instagram: result.config }
+        }
+        setFeedback(
+          feedback,
+          `Success (Instagram)\nMessage ID: ${result.messageId || '-'}\n\n${JSON.stringify(result.meta, null, 2)}`,
+          'ok',
+        )
+        toast('Instagram message accepted by Meta')
+        await refreshAll(false)
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Send failed'
+        setFeedback(feedback, message, 'err')
+        toast(message, 'err')
+      }
+      if (textArea) textArea.value = ''
+      return
+    }
+    const to = normalizePhone(String(fd.get('to') || ''))
+    if (!to) {
+      setFeedback(feedback, 'Choose or enter a phone number first.', 'warn')
       return
     }
     state.selectedChatPhone = to
@@ -2927,10 +3282,10 @@ async function refreshAll(showToast: boolean) {
     state.playground = playground?.settings || state.playground
     state.health = health
     state.events = events.events
-    state.conversations =
+    state.waConversations =
       conversations.conversations.length > 0
         ? conversations.conversations
-        : buildConversationsFromEvents(events.events)
+        : buildConversationsFromEvents(events.events, 'whatsapp')
     state.aiActivities = aiActivity.activities
     state.aiTools = aiActivity.tools || []
     if (!state.selectedAiActivityId && state.aiActivities[0]) {
@@ -2984,11 +3339,17 @@ function startLiveUpdates() {
     if ((payload.kind === 'event' || payload.kind === 'event_update') && payload.event) {
       if (payload.kind === 'event_update') upsertEvent(payload.event)
       else mergeEvent(payload.event)
-      state.conversations = buildConversationsFromEvents(state.events)
+      const ch = eventChannel(payload.event)
+      if (ch === 'whatsapp') {
+        state.waConversations = buildConversationsFromEvents(state.events, 'whatsapp')
+      }
+      ensureSelectedChat()
       if (payload.kind === 'event' && payload.event.type === 'incoming_message') {
-        const phone = contactPhoneForEvent(payload.event)
-        if (phone) state.selectedChatPhone = phone
-        if (state.config) {
+        if (state.chatChannel === ch) {
+          const phone = contactIdForEvent(payload.event, ch)
+          if (phone) state.selectedChatPhone = phone
+        }
+        if (state.config && ch === 'whatsapp') {
           state.config = {
             ...state.config,
             messagesReceived: state.config.messagesReceived + 1,
